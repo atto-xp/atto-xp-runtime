@@ -1,0 +1,45 @@
+#ifndef ATTOXP_HANDLE_TABLE_H
+#define ATTOXP_HANDLE_TABLE_H
+/* HOST REFERENCE ONLY. No native UI adapter or guest ABI link is implied. */
+#include <pthread.h>
+#include <stdint.h>
+#define AXP_TABLE_CAPACITY 64u
+#define AXP_CLOSED_SCENES 64u
+typedef struct { uint64_t app, scene, actor; } axp_principal;
+typedef struct { uint64_t nonce_hi, nonce_lo, generation; } axp_handle;
+typedef enum {
+  AXP_H_OK=0, AXP_H_INVALID=1, AXP_H_STALE=2, AXP_H_DENIED=3,
+  AXP_H_QUOTA=4, AXP_H_COLLISION=5, AXP_H_BUSY=6, AXP_H_CLOSED=7
+} axp_h_status;
+typedef struct {
+  axp_handle token;
+  axp_principal owner;
+  uint32_t kind;
+  uint32_t pins;
+  int occupied;
+  int live;
+} axp_entry;
+typedef struct { uint64_t app, scene; } axp_closed_scene;
+typedef struct {
+  pthread_mutex_t mu;
+  axp_entry slots[AXP_TABLE_CAPACITY];
+  axp_closed_scene tombstones[AXP_CLOSED_SCENES];
+  uint32_t closed_count;
+  int sealed;
+} axp_handle_table;
+/* IDs must be supplied by a trusted host CSPRNG, NEVER by guest input.
+ * Entry creation never authorizes any OS capability by itself. */
+axp_h_status axp_table_init(axp_handle_table *table);
+axp_h_status axp_table_open(axp_handle_table *table, axp_principal owner,
+                            uint32_t kind, uint64_t nonce_hi,
+                            uint64_t nonce_lo, axp_handle *out);
+axp_h_status axp_table_check(axp_handle_table *table, axp_principal owner,
+                             uint32_t kind, axp_handle token);
+axp_h_status axp_table_pin(axp_handle_table *table, axp_principal owner,
+                           uint32_t kind, axp_handle token);
+axp_h_status axp_table_unpin(axp_handle_table *table, axp_handle token);
+/* Closing is terminal for an (app,scene) identity. Recreated scenes need new ID. */
+axp_h_status axp_table_close_scene(axp_handle_table *table,
+                                  uint64_t app, uint64_t scene);
+axp_h_status axp_table_destroy(axp_handle_table *table);
+#endif

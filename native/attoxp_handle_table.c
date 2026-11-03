@@ -1,0 +1,137 @@
+#include "../include/attoxp_handle_table.h"
+#include <limits.h>
+#include <string.h>
+static int principal_valid(axp_principal p) {
+  return p.app != 0 && p.scene != 0 && p.actor != 0;
+}
+static int same_handle(axp_handle a, axp_handle b) {
+  return a.nonce_hi == b.nonce_hi && a.nonce_lo == b.nonce_lo &&
+    a.generation == b.generation;
+}
+static int is_closed(const axp_handle_table *t, uint64_t app, uint64_t scene) {
+  for (uint32_t i=0; i<t->closed_count; ++i) {
+    if (t->tombstones[i].app == app && t->tombstones[i].scene == scene)
+      return 1;
+  }
+  return 0;
+}
+static axp_entry *find_slot(axp_handle_table *t, axp_handle token) {
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    axp_entry *e = &t->slots[i];
+    if (e->occupied && same_handle(e->token, token)) return e;
+  }
+  return 0;
+}
+static axp_h_status check_locked(axp_handle_table *t, axp_principal owner,
+                                  uint32_t kind, axp_handle token) {
+  if (t->sealed) return AXP_H_CLOSED;
+  if (!principal_valid(owner) || kind == 0) return AXP_H_INVALID;
+  axp_entry *e = find_slot(t, token);
+  if (!e || !e->live) return AXP_H_STALE;
+  if (e->kind != kind || e->owner.app != owner.app ||
+      e->owner.scene != owner.scene || e->owner.actor != owner.actor)
+    return AXP_H_DENIED;
+  return AXP_H_OK;
+}
+axp_h_status axp_table_init(axp_handle_table *t) {
+  if (!t) return AXP_H_INVALID;
+  memset(t, 0, sizeof(*t));
+  return pthread_mutex_init(&t->mu, 0) == 0 ? AXP_H_OK : AXP_H_BUSY;
+}
+axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
+                            uint32_t kind, uint64_t hi, uint64_t lo,
+                            axp_handle *out) {
+  if (!t || !out || !principal_valid(owner) || !kind || (!hi && !lo))
+    return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  if (t->sealed || is_closed(t, owner.app, owner.scene)) {
+    pthread_mutex_unlock(&t->mu); return AXP_H_CLOSED;
+  }
+  axp_entry *free_entry=0;
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    axp_entry *e=&t->slots[i];
+    if (e->occupied && e->token.nonce_hi == hi && e->token.nonce_lo == lo) {
+      pthread_mutex_unlock(&t->mu); return AXP_H_COLLISION;
+    }
+    if (!e->occupied && e->token.generation < UINT64_MAX && !free_entry)
+      free_entry=e;
+  }
+  if (!free_entry) { pthread_mutex_unlock(&t->mu); return AXP_H_QUOTA; }
+  const uint64_t new_generation=free_entry->token.generation + 1;
+  free_entry->token=(axp_handle){hi,lo,new_generation};
+  free_entry->owner=owner;
+  free_entry->kind=kind;
+  free_entry->pins=0;
+  free_entry->occupied=1;
+  free_entry->live=1;
+  *out=free_entry->token;
+  pthread_mutex_unlock(&t->mu);
+  return AXP_H_OK;
+}
+axp_h_status axp_table_check(axp_handle_table *t, axp_principal owner,
+                             uint32_t kind, axp_handle token) {
+  if (!t) return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  const axp_h_status s=check_locked(t,owner,kind,token);
+  pthread_mutex_unlock(&t->mu); return s;
+}
+axp_h_status axp_table_pin(axp_handle_table *t, axp_principal owner,
+                           uint32_t kind, axp_handle token) {
+  if (!t) return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  axp_h_status s=check_locked(t,owner,kind,token);
+  if (s == AXP_H_OK) {
+    axp_entry *e=find_slot(t,token);
+    if (e->pins == UINT32_MAX) s=AXP_H_QUOTA;
+    else e->pins++;
+  }
+  pthread_mutex_unlock(&t->mu); return s;
+}
+axp_h_status axp_table_unpin(axp_handle_table *t, axp_handle token) {
+  if (!t) return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  axp_entry *e=find_slot(t,token);
+  axp_h_status s=AXP_H_STALE;
+  /* Trusted native completion path only; pin records are not guest-exposed. */
+  if (e && e->pins) {
+    e->pins--;
+    if (!e->pins && !e->live) e->occupied=0;
+    s=AXP_H_OK;
+  }
+  pthread_mutex_unlock(&t->mu); return s;
+}
+axp_h_status axp_table_close_scene(axp_handle_table *t,
+                                    uint64_t app, uint64_t scene) {
+  if (!t || !app || !scene) return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  if (is_closed(t,app,scene)) {
+    pthread_mutex_unlock(&t->mu); return AXP_H_CLOSED;
+  }
+  if (t->closed_count == AXP_CLOSED_SCENES) {
+    /* Deny new grants if the permanent scene-fence budget is exhausted. */
+    t->sealed=1;
+    for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) t->slots[i].live=0;
+    pthread_mutex_unlock(&t->mu); return AXP_H_QUOTA;
+  }
+  t->tombstones[t->closed_count++]=(axp_closed_scene){app,scene};
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    axp_entry *e=&t->slots[i];
+    if (e->occupied && e->owner.app==app && e->owner.scene==scene) {
+      e->live=0; /* invalidates callbacks before any view/object disposal */
+      if (!e->pins) e->occupied=0;
+    }
+  }
+  pthread_mutex_unlock(&t->mu); return AXP_H_OK;
+}
+axp_h_status axp_table_destroy(axp_handle_table *t) {
+  if (!t) return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    if (t->slots[i].pins) {
+      pthread_mutex_unlock(&t->mu); return AXP_H_BUSY;
+    }
+  }
+  t->sealed=1;
+  pthread_mutex_unlock(&t->mu);
+  return pthread_mutex_destroy(&t->mu)==0 ? AXP_H_OK : AXP_H_BUSY;
+}
