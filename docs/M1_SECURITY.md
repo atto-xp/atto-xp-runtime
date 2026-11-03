@@ -18,3 +18,11 @@ Run `make test` (host-only). Run `make asan` when supported. Add native UI
 dispatcher, scoped permission checks, producer/consumer FIFO and cancellation
 fences before any real platform promotion. Exact-head, stepful CI and
 independent review are mandatory.
+
+## M1 claim-token hardening follow-up
+
+Each host pin now receives a single-use serial ticket bound to the full handle
+identity+generation. Duplicate, forged or stale serial acknowledgments are
+rejected even while another native operation remains pinned. All pins and
+live records must be retired before registry destruction. These claim tickets
+must NEVER be exposed to guest source or actor messages.

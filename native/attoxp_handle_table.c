@@ -62,6 +62,8 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   free_entry->owner=owner;
   free_entry->kind=kind;
   free_entry->pins=0;
+  free_entry->next_pin_serial=1;
+  memset(free_entry->live_pin_serials,0,sizeof(free_entry->live_pin_serials));
   free_entry->occupied=1;
   free_entry->live=1;
   *out=free_entry->token;
@@ -76,27 +78,45 @@ axp_h_status axp_table_check(axp_handle_table *t, axp_principal owner,
   pthread_mutex_unlock(&t->mu); return s;
 }
 axp_h_status axp_table_pin(axp_handle_table *t, axp_principal owner,
-                           uint32_t kind, axp_handle token) {
-  if (!t) return AXP_H_INVALID;
+                           uint32_t kind, axp_handle token,
+                           axp_pin_ticket *out_pin) {
+  if (!t || !out_pin) return AXP_H_INVALID;
   pthread_mutex_lock(&t->mu);
   axp_h_status s=check_locked(t,owner,kind,token);
   if (s == AXP_H_OK) {
     axp_entry *e=find_slot(t,token);
-    if (e->pins == UINT32_MAX) s=AXP_H_QUOTA;
-    else e->pins++;
+    if (e->pins >= AXP_PIN_CLAIMS || e->next_pin_serial == UINT64_MAX) {
+      s=AXP_H_QUOTA;
+    } else {
+      uint32_t slot=0;
+      while (slot<AXP_PIN_CLAIMS && e->live_pin_serials[slot]!=0) slot++;
+      if (slot==AXP_PIN_CLAIMS) s=AXP_H_QUOTA;
+      else {
+        const uint64_t serial=e->next_pin_serial++;
+        e->live_pin_serials[slot]=serial;
+        e->pins++;
+        *out_pin=(axp_pin_ticket){token,serial};
+      }
+    }
   }
   pthread_mutex_unlock(&t->mu); return s;
 }
-axp_h_status axp_table_unpin(axp_handle_table *t, axp_handle token) {
-  if (!t) return AXP_H_INVALID;
+axp_h_status axp_table_unpin(axp_handle_table *t, axp_pin_ticket pin) {
+  if (!t || pin.serial == 0) return AXP_H_INVALID;
   pthread_mutex_lock(&t->mu);
-  axp_entry *e=find_slot(t,token);
+  axp_entry *e=find_slot(t,pin.handle);
   axp_h_status s=AXP_H_STALE;
-  /* Trusted native completion path only; pin records are not guest-exposed. */
+  /* Each host-only ticket can settle exactly once, including after close. */
   if (e && e->pins) {
-    e->pins--;
-    if (!e->pins && !e->live) e->occupied=0;
-    s=AXP_H_OK;
+    for (uint32_t i=0; i<AXP_PIN_CLAIMS; ++i) {
+      if (e->live_pin_serials[i]==pin.serial) {
+        e->live_pin_serials[i]=0;
+        e->pins--;
+        if (!e->pins && !e->live) e->occupied=0;
+        s=AXP_H_OK;
+        break;
+      }
+    }
   }
   pthread_mutex_unlock(&t->mu); return s;
 }
@@ -127,7 +147,7 @@ axp_h_status axp_table_destroy(axp_handle_table *t) {
   if (!t) return AXP_H_INVALID;
   pthread_mutex_lock(&t->mu);
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
-    if (t->slots[i].pins) {
+    if (t->slots[i].pins || t->slots[i].live) {
       pthread_mutex_unlock(&t->mu); return AXP_H_BUSY;
     }
   }

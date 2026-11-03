@@ -5,17 +5,21 @@
 #include <stdint.h>
 #define AXP_TABLE_CAPACITY 64u
 #define AXP_CLOSED_SCENES 64u
+#define AXP_PIN_CLAIMS 16u
 typedef struct { uint64_t app, scene, actor; } axp_principal;
 typedef struct { uint64_t nonce_hi, nonce_lo, generation; } axp_handle;
 typedef enum {
   AXP_H_OK=0, AXP_H_INVALID=1, AXP_H_STALE=2, AXP_H_DENIED=3,
   AXP_H_QUOTA=4, AXP_H_COLLISION=5, AXP_H_BUSY=6, AXP_H_CLOSED=7
 } axp_h_status;
+typedef struct { axp_handle handle; uint64_t serial; } axp_pin_ticket;
 typedef struct {
   axp_handle token;
   axp_principal owner;
   uint32_t kind;
   uint32_t pins;
+  uint64_t next_pin_serial;
+  uint64_t live_pin_serials[AXP_PIN_CLAIMS];
   int occupied;
   int live;
 } axp_entry;
@@ -36,8 +40,8 @@ axp_h_status axp_table_open(axp_handle_table *table, axp_principal owner,
 axp_h_status axp_table_check(axp_handle_table *table, axp_principal owner,
                              uint32_t kind, axp_handle token);
 axp_h_status axp_table_pin(axp_handle_table *table, axp_principal owner,
-                           uint32_t kind, axp_handle token);
-axp_h_status axp_table_unpin(axp_handle_table *table, axp_handle token);
+                           uint32_t kind, axp_handle token, axp_pin_ticket *out_pin);
+axp_h_status axp_table_unpin(axp_handle_table *table, axp_pin_ticket pin);
 /* Closing is terminal for an (app,scene) identity. Recreated scenes need new ID. */
 axp_h_status axp_table_close_scene(axp_handle_table *table,
                                   uint64_t app, uint64_t scene);
