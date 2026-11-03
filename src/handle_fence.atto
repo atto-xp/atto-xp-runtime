@@ -1,0 +1,41 @@
+// Pure claim checks only. Real host table must bind unpredictable handle ids,
+// app, scene, actor owner, kind, generation and lifecycle under synchronization.
+// Never treat a caller-provided id or these booleans as an authority token.
+define module handle_fence as
+  pub fnc owns_live_handle(int stored_app, int claimed_app,
+                           int stored_scene, int claimed_scene,
+                           int stored_actor, int claimed_actor,
+                           int stored_generation, int claimed_generation,
+                           bool live): bool {
+    return live && stored_app > 0 && stored_scene > 0 &&
+      stored_actor > 0 && stored_generation > 0 &&
+      stored_app == claimed_app && stored_scene == claimed_scene &&
+      stored_actor == claimed_actor &&
+      stored_generation == claimed_generation;
+  }
+
+  // Retire only after all native callback and async reference pins drain.
+  pub fnc may_retire(bool closing, int outstanding_pins,
+                     int outstanding_callbacks): bool {
+    return closing && outstanding_pins == 0 &&
+      outstanding_callbacks == 0;
+  }
+
+  // Admission and later UI-thread commit both check the current revision.
+  pub fnc may_commit(bool scene_active, bool on_ui_thread,
+                     bool owner_granted, int expected_revision,
+                     int current_revision): bool {
+    return scene_active && on_ui_thread && owner_granted &&
+      expected_revision >= 0 && expected_revision == current_revision;
+  }
+
+  pub fnc self_check(): bool {
+    return owns_live_handle(1,1,2,2,3,3,4,4,true) &&
+      !owns_live_handle(1,1,2,9,3,3,4,4,true) &&
+      !owns_live_handle(1,1,2,2,3,3,4,3,true) &&
+      !owns_live_handle(1,1,2,2,3,3,4,4,false) &&
+      may_retire(true,0,0) && !may_retire(true,1,0) &&
+      may_commit(true,true,true,9,9) &&
+      !may_commit(true,false,true,9,9);
+  }
+end
