@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+#define AXP_SMOKE_READY_TICKS 6000u /* two minutes at the adapters' 20 ms tick */
+
 typedef enum axp_smoke_op { AXP_SMOKE_END = 0, AXP_SMOKE_EXPECT = 1, AXP_SMOKE_PRESS = 2 } axp_smoke_op;
 
 typedef struct axp_smoke_step {
@@ -35,6 +37,9 @@ typedef struct axp_smoke_driver {
   int (*press)(void *ctx, uint32_t node);
   /* Copy the text the native widget displays. Return 0 if the node is missing. */
   int (*read_text)(void *ctx, uint32_t node, char *out, size_t capacity);
+  /* Optional. Return 1 once the app is really on screen; the script waits for it, so
+   * a pass cannot come from widgets no one could see. NULL means no gate (host tests). */
+  int (*ready)(void *ctx);
 } axp_smoke_driver;
 
 typedef enum axp_smoke_status { AXP_SMOKE_RUNNING = 0, AXP_SMOKE_PASS = 1, AXP_SMOKE_FAIL = 2 } axp_smoke_status;
@@ -42,12 +47,14 @@ typedef enum axp_smoke_status { AXP_SMOKE_RUNNING = 0, AXP_SMOKE_PASS = 1, AXP_S
 typedef struct axp_smoke {
   const axp_smoke_script *script;
   size_t step;
+  uint32_t waited_ticks;
   axp_smoke_status status;
   char message[256];
 } axp_smoke;
 
 void axp_smoke_begin(axp_smoke *smoke, const axp_smoke_script *script);
-/* Call repeatedly from the UI loop until it stops returning RUNNING. */
+/* Call repeatedly from the UI loop until it stops returning RUNNING. Fails if the
+ * driver is still not ready after AXP_SMOKE_READY_TICKS calls. */
 axp_smoke_status axp_smoke_tick(axp_smoke *smoke, axp_app *app, const axp_smoke_driver *driver);
 /* Fixed one-line result, which CI greps for: "AXP_SMOKE PASS app=... target=...". */
 void axp_smoke_report(const axp_smoke *smoke, const axp_app *app, const char *target,
