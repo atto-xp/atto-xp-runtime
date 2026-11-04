@@ -1,5 +1,8 @@
 #include "../include/attoxp_handle_table.h"
 #include <assert.h>
+#if defined(NDEBUG)
+#error "AttoXP security tests require active assertions; compile with -UNDEBUG"
+#endif
 #include <stdio.h>
 int main(void) {
   axp_handle_table t;
