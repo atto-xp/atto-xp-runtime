@@ -10,6 +10,8 @@ test:
 	.build/handle_table_test
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/handle_revoke_test.c -o .build/handle_revoke_test
 	.build/handle_revoke_test
+	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/nonce_retirement_test.c -o .build/nonce_retirement_test
+	.build/nonce_retirement_test
 	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_test.c -o .build/app_test
 	.build/app_test
 asan:
