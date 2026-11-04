@@ -77,6 +77,7 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   memset(free_entry->live_pin_serials,0,sizeof(free_entry->live_pin_serials));
   free_entry->occupied=1;
   free_entry->live=1;
+  free_entry->revoked=0;
   t->identities[t->identity_count++]=(axp_retired_identity){hi,lo};
   *out=free_entry->token;
   pthread_mutex_unlock(&t->mu);
@@ -124,7 +125,7 @@ axp_h_status axp_table_unpin(axp_handle_table *t, axp_pin_ticket pin) {
       if (e->live_pin_serials[i]==pin.serial) {
         e->live_pin_serials[i]=0;
         e->pins--;
-        if (!e->pins && !e->live) e->occupied=0;
+        if (!e->pins && !e->live && !e->revoked) e->occupied=0;
         s=AXP_H_OK;
         break;
       }
@@ -142,6 +143,7 @@ axp_h_status axp_table_revoke(axp_handle_table *t, axp_principal owner,
     /* Retain occupied identity to allow eventual scene-wide tombstone.
      * In-flight pin tickets still settle, but access is immediately fenced. */
     e->live=0;
+    e->revoked=1;
   }
   pthread_mutex_unlock(&t->mu);
   return status;
@@ -179,6 +181,7 @@ axp_h_status axp_table_close_scene(axp_handle_table *t,
     axp_entry *e=&t->slots[i];
     if (e->occupied && e->owner.app==app && e->owner.scene==scene) {
       e->live=0; /* invalidates callbacks before any view/object disposal */
+      e->revoked=0; /* scene tombstone now owns the revocation fence */
       if (!e->pins) e->occupied=0;
     }
   }
@@ -188,7 +191,7 @@ axp_h_status axp_table_destroy(axp_handle_table *t) {
   if (!t) return AXP_H_INVALID;
   pthread_mutex_lock(&t->mu);
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
-    if (t->slots[i].pins || t->slots[i].live) {
+    if (t->slots[i].pins || t->slots[i].live || t->slots[i].revoked) {
       pthread_mutex_unlock(&t->mu); return AXP_H_BUSY;
     }
   }

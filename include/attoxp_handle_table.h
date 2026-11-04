@@ -23,6 +23,7 @@ typedef struct {
   uint64_t live_pin_serials[AXP_PIN_CLAIMS];
   int occupied;
   int live;
+  int revoked;
 } axp_entry;
 typedef struct { uint64_t app, scene; } axp_closed_scene;
 typedef struct { uint64_t nonce_hi, nonce_lo; } axp_retired_identity;
