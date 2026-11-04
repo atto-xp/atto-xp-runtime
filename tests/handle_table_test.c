@@ -31,7 +31,13 @@ int main(void) {
   axp_pin_ticket forged=claim1; forged.serial=999;
   assert(axp_table_unpin(&t,forged)==AXP_H_STALE);
   assert(axp_table_destroy(&t)==AXP_H_BUSY);
+  const uint32_t original_closed=t.closed_count;
+  for (uint32_t i=0; i<AXP_CLOSED_SCENES+10u; ++i) {
+    assert(axp_table_close_scene(&t,7,1000u+i)==AXP_H_STALE);
+  }
+  assert(t.closed_count==original_closed);
   assert(axp_table_close_scene(&t,2,11)==AXP_H_OK);
+  assert(t.closed_count==original_closed+1u);
   assert(axp_table_check(&t,a,1,h)==AXP_H_STALE);
   assert(axp_table_open(&t,a,1,55,66,&(axp_handle){0})==AXP_H_CLOSED);
   assert(axp_table_unpin(&t,claim1)==AXP_H_OK);

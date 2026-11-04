@@ -139,6 +139,21 @@ axp_h_status axp_table_close_scene(axp_handle_table *t,
   if (is_closed(t,app,scene)) {
     pthread_mutex_unlock(&t->mu); return AXP_H_CLOSED;
   }
+  /* Unknown scene closures must not consume irreversible tombstones:
+   * otherwise one hostile caller can exhaust the entire close budget. */
+  int known_scene=0;
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    if (t->slots[i].occupied &&
+        t->slots[i].owner.app == app &&
+        t->slots[i].owner.scene == scene) {
+      known_scene=1;
+      break;
+    }
+  }
+  if (!known_scene) {
+    pthread_mutex_unlock(&t->mu);
+    return AXP_H_STALE;
+  }
   if (t->closed_count == AXP_CLOSED_SCENES) {
     /* Deny new grants if the permanent scene-fence budget is exhausted. */
     t->sealed=1;
