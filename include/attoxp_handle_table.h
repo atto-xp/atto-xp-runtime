@@ -6,6 +6,7 @@
 #define AXP_TABLE_CAPACITY 64u
 #define AXP_CLOSED_SCENES 64u
 #define AXP_PIN_CLAIMS 16u
+#define AXP_NONCE_HISTORY 256u
 typedef struct { uint64_t app, scene, actor; } axp_principal;
 typedef struct { uint64_t nonce_hi, nonce_lo, generation; } axp_handle;
 typedef enum {
@@ -24,11 +25,14 @@ typedef struct {
   int live;
 } axp_entry;
 typedef struct { uint64_t app, scene; } axp_closed_scene;
+typedef struct { uint64_t nonce_hi, nonce_lo; } axp_retired_identity;
 typedef struct {
   pthread_mutex_t mu;
   axp_entry slots[AXP_TABLE_CAPACITY];
   axp_closed_scene tombstones[AXP_CLOSED_SCENES];
   uint32_t closed_count;
+  axp_retired_identity identities[AXP_NONCE_HISTORY];
+  uint32_t identity_count;
   int sealed;
 } axp_handle_table;
 /* IDs must be supplied by a trusted host CSPRNG, NEVER by guest input.

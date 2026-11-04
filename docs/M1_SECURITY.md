@@ -26,3 +26,13 @@ identity+generation. Duplicate, forged or stale serial acknowledgments are
 rejected even while another native operation remains pinned. All pins and
 live records must be retired before registry destruction. These claim tickets
 must NEVER be exposed to guest source or actor messages.
+
+### Source-local hardening follow-up
+
+Issued 128-bit nonces are now retained in a 256-entry bounded retirement
+ledger, so even deliberately reused nonce inputs cannot resurrect a stale
+identity after its original slot is freed. Ledger exhaustion denies new opens
+rather than forgetting old identities. The production integration must feed
+fresh CSPRNG output into the trusted host entrypoint. Tests cover retired
+nonce collisions, all 16 concurrent pin tickets, over-capacity denial and
+double settlement; these are native C executed reference cases.

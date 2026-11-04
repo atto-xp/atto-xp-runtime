@@ -40,10 +40,22 @@ int main(void) {
   assert(axp_table_unpin(&t,claim2)==AXP_H_STALE);
   axp_principal next={2,12,7};
   axp_handle next_h={0};
-  assert(axp_table_open(&t,next,1,88,99,&next_h)==AXP_H_OK);
+  /* Closing cannot permit re-issuing a previous 128-bit identity. */
+  assert(axp_table_open(&t,next,1,88,99,&next_h)==AXP_H_COLLISION);
+  assert(axp_table_open(&t,next,1,88,100,&next_h)==AXP_H_OK);
   assert(next_h.generation>h.generation);
   assert(axp_table_check(&t,a,1,h)==AXP_H_STALE);
   assert(axp_table_check(&t,next,1,next_h)==AXP_H_OK);
+  /* Pin capacity must be bounded and each claim must settle once. */
+  axp_pin_ticket tickets[AXP_PIN_CLAIMS]={0};
+  for (unsigned i=0; i<AXP_PIN_CLAIMS; ++i)
+    assert(axp_table_pin(&t,next,1,next_h,&tickets[i])==AXP_H_OK);
+  axp_pin_ticket overflow={0};
+  assert(axp_table_pin(&t,next,1,next_h,&overflow)==AXP_H_QUOTA);
+  for (unsigned i=0; i<AXP_PIN_CLAIMS; ++i) {
+    assert(axp_table_unpin(&t,tickets[i])==AXP_H_OK);
+    assert(axp_table_unpin(&t,tickets[i])==AXP_H_STALE);
+  }
   pthread_t threads[2];
   assert(!pthread_create(&threads[0],0,concurrent_check,&t));
   assert(!pthread_create(&threads[1],0,concurrent_check,&t));

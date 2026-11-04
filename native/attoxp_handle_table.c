@@ -47,6 +47,17 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   if (t->sealed || is_closed(t, owner.app, owner.scene)) {
     pthread_mutex_unlock(&t->mu); return AXP_H_CLOSED;
   }
+  /* Check EVERY issued nonce, not only active slots. A reused retired
+   * identity could otherwise acquire another actor's stale authority. */
+  if (t->identity_count == AXP_NONCE_HISTORY) {
+    pthread_mutex_unlock(&t->mu); return AXP_H_QUOTA;
+  }
+  for (uint32_t i=0; i<t->identity_count; ++i) {
+    if (t->identities[i].nonce_hi == hi &&
+        t->identities[i].nonce_lo == lo) {
+      pthread_mutex_unlock(&t->mu); return AXP_H_COLLISION;
+    }
+  }
   axp_entry *free_entry=0;
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     axp_entry *e=&t->slots[i];
@@ -66,6 +77,7 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   memset(free_entry->live_pin_serials,0,sizeof(free_entry->live_pin_serials));
   free_entry->occupied=1;
   free_entry->live=1;
+  t->identities[t->identity_count++]=(axp_retired_identity){hi,lo};
   *out=free_entry->token;
   pthread_mutex_unlock(&t->mu);
   return AXP_H_OK;
