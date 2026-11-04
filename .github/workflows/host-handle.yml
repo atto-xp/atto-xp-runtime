@@ -20,3 +20,7 @@ jobs:
         run: make test
       - name: ASan and UBSan host reference
         run: make asan
+      - name: App runtime under TSan
+        run: make tsan
+      - name: Vendored sources match SHA256SUMS
+        run: cd vendor/attoxp && sha256sum -c SHA256SUMS

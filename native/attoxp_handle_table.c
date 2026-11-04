@@ -36,38 +36,38 @@ static axp_h_status check_locked(axp_handle_table *t, axp_principal owner,
 axp_h_status axp_table_init(axp_handle_table *t) {
   if (!t) return AXP_H_INVALID;
   memset(t, 0, sizeof(*t));
-  return pthread_mutex_init(&t->mu, 0) == 0 ? AXP_H_OK : AXP_H_BUSY;
+  return axp_mutex_init(&t->mu) == 0 ? AXP_H_OK : AXP_H_BUSY;
 }
 axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
                             uint32_t kind, uint64_t hi, uint64_t lo,
                             axp_handle *out) {
   if (!t || !out || !principal_valid(owner) || !kind || (!hi && !lo))
     return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   if (t->sealed || is_closed(t, owner.app, owner.scene)) {
-    pthread_mutex_unlock(&t->mu); return AXP_H_CLOSED;
+    axp_mutex_unlock(&t->mu); return AXP_H_CLOSED;
   }
   /* Check EVERY issued nonce, not only active slots. A reused retired
    * identity could otherwise acquire another actor's stale authority. */
   if (t->identity_count == AXP_NONCE_HISTORY) {
-    pthread_mutex_unlock(&t->mu); return AXP_H_QUOTA;
+    axp_mutex_unlock(&t->mu); return AXP_H_QUOTA;
   }
   for (uint32_t i=0; i<t->identity_count; ++i) {
     if (t->identities[i].nonce_hi == hi &&
         t->identities[i].nonce_lo == lo) {
-      pthread_mutex_unlock(&t->mu); return AXP_H_COLLISION;
+      axp_mutex_unlock(&t->mu); return AXP_H_COLLISION;
     }
   }
   axp_entry *free_entry=0;
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     axp_entry *e=&t->slots[i];
     if (e->occupied && e->token.nonce_hi == hi && e->token.nonce_lo == lo) {
-      pthread_mutex_unlock(&t->mu); return AXP_H_COLLISION;
+      axp_mutex_unlock(&t->mu); return AXP_H_COLLISION;
     }
     if (!e->occupied && e->token.generation < UINT64_MAX && !free_entry)
       free_entry=e;
   }
-  if (!free_entry) { pthread_mutex_unlock(&t->mu); return AXP_H_QUOTA; }
+  if (!free_entry) { axp_mutex_unlock(&t->mu); return AXP_H_QUOTA; }
   const uint64_t new_generation=free_entry->token.generation + 1;
   free_entry->token=(axp_handle){hi,lo,new_generation};
   free_entry->owner=owner;
@@ -80,21 +80,21 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   free_entry->revoked=0;
   t->identities[t->identity_count++]=(axp_retired_identity){hi,lo};
   *out=free_entry->token;
-  pthread_mutex_unlock(&t->mu);
+  axp_mutex_unlock(&t->mu);
   return AXP_H_OK;
 }
 axp_h_status axp_table_check(axp_handle_table *t, axp_principal owner,
                              uint32_t kind, axp_handle token) {
   if (!t) return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   const axp_h_status s=check_locked(t,owner,kind,token);
-  pthread_mutex_unlock(&t->mu); return s;
+  axp_mutex_unlock(&t->mu); return s;
 }
 axp_h_status axp_table_pin(axp_handle_table *t, axp_principal owner,
                            uint32_t kind, axp_handle token,
                            axp_pin_ticket *out_pin) {
   if (!t || !out_pin) return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   axp_h_status s=check_locked(t,owner,kind,token);
   if (s == AXP_H_OK) {
     axp_entry *e=find_slot(t,token);
@@ -112,11 +112,11 @@ axp_h_status axp_table_pin(axp_handle_table *t, axp_principal owner,
       }
     }
   }
-  pthread_mutex_unlock(&t->mu); return s;
+  axp_mutex_unlock(&t->mu); return s;
 }
 axp_h_status axp_table_unpin(axp_handle_table *t, axp_pin_ticket pin) {
   if (!t || pin.serial == 0) return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   axp_entry *e=find_slot(t,pin.handle);
   axp_h_status s=AXP_H_STALE;
   /* Each host-only ticket can settle exactly once, including after close. */
@@ -131,12 +131,12 @@ axp_h_status axp_table_unpin(axp_handle_table *t, axp_pin_ticket pin) {
       }
     }
   }
-  pthread_mutex_unlock(&t->mu); return s;
+  axp_mutex_unlock(&t->mu); return s;
 }
 axp_h_status axp_table_revoke(axp_handle_table *t, axp_principal owner,
                               uint32_t kind, axp_handle token) {
   if (!t) return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   const axp_h_status status=check_locked(t,owner,kind,token);
   if (status==AXP_H_OK) {
     axp_entry *e=find_slot(t,token);
@@ -145,15 +145,15 @@ axp_h_status axp_table_revoke(axp_handle_table *t, axp_principal owner,
     e->live=0;
     e->revoked=1;
   }
-  pthread_mutex_unlock(&t->mu);
+  axp_mutex_unlock(&t->mu);
   return status;
 }
 axp_h_status axp_table_close_scene(axp_handle_table *t,
                                     uint64_t app, uint64_t scene) {
   if (!t || !app || !scene) return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   if (is_closed(t,app,scene)) {
-    pthread_mutex_unlock(&t->mu); return AXP_H_CLOSED;
+    axp_mutex_unlock(&t->mu); return AXP_H_CLOSED;
   }
   /* Unknown scene closures must not consume irreversible tombstones:
    * otherwise one hostile caller can exhaust the entire close budget. */
@@ -167,14 +167,14 @@ axp_h_status axp_table_close_scene(axp_handle_table *t,
     }
   }
   if (!known_scene) {
-    pthread_mutex_unlock(&t->mu);
+    axp_mutex_unlock(&t->mu);
     return AXP_H_STALE;
   }
   if (t->closed_count == AXP_CLOSED_SCENES) {
     /* Deny new grants if the permanent scene-fence budget is exhausted. */
     t->sealed=1;
     for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) t->slots[i].live=0;
-    pthread_mutex_unlock(&t->mu); return AXP_H_QUOTA;
+    axp_mutex_unlock(&t->mu); return AXP_H_QUOTA;
   }
   t->tombstones[t->closed_count++]=(axp_closed_scene){app,scene};
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
@@ -185,17 +185,17 @@ axp_h_status axp_table_close_scene(axp_handle_table *t,
       if (!e->pins) e->occupied=0;
     }
   }
-  pthread_mutex_unlock(&t->mu); return AXP_H_OK;
+  axp_mutex_unlock(&t->mu); return AXP_H_OK;
 }
 axp_h_status axp_table_destroy(axp_handle_table *t) {
   if (!t) return AXP_H_INVALID;
-  pthread_mutex_lock(&t->mu);
+  axp_mutex_lock(&t->mu);
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     if (t->slots[i].pins || t->slots[i].live || t->slots[i].revoked) {
-      pthread_mutex_unlock(&t->mu); return AXP_H_BUSY;
+      axp_mutex_unlock(&t->mu); return AXP_H_BUSY;
     }
   }
   t->sealed=1;
-  pthread_mutex_unlock(&t->mu);
-  return pthread_mutex_destroy(&t->mu)==0 ? AXP_H_OK : AXP_H_BUSY;
+  axp_mutex_unlock(&t->mu);
+  return axp_mutex_destroy(&t->mu)==0 ? AXP_H_OK : AXP_H_BUSY;
 }

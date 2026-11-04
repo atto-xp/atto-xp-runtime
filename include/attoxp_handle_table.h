@@ -1,7 +1,7 @@
 #ifndef ATTOXP_HANDLE_TABLE_H
 #define ATTOXP_HANDLE_TABLE_H
 /* HOST REFERENCE ONLY. No native UI adapter or guest ABI link is implied. */
-#include <pthread.h>
+#include "attoxp_mutex.h"
 #include <stdint.h>
 #define AXP_TABLE_CAPACITY 64u
 #define AXP_CLOSED_SCENES 64u
@@ -28,7 +28,7 @@ typedef struct {
 typedef struct { uint64_t app, scene; } axp_closed_scene;
 typedef struct { uint64_t nonce_hi, nonce_lo; } axp_retired_identity;
 typedef struct {
-  pthread_mutex_t mu;
+  axp_mutex mu;
   axp_entry slots[AXP_TABLE_CAPACITY];
   axp_closed_scene tombstones[AXP_CLOSED_SCENES];
   uint32_t closed_count;

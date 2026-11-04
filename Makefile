@@ -1,13 +1,22 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic
-.PHONY: test asan clean
+ABI := vendor/attoxp/atto-xp-abi
+INC := -Iinclude -I$(ABI)/include
+APP_SRC := native/attoxp_handle_table.c native/attoxp_app.c native/attoxp_smoke.c $(ABI)/native/attoxp_wire.c
+.PHONY: test asan tsan clean
 test:
 	mkdir -p .build
 	$(CC) $(CFLAGS) -pthread native/attoxp_handle_table.c tests/handle_table_test.c -o .build/handle_table_test
 	.build/handle_table_test
 	$(CC) $(CFLAGS) -pthread native/attoxp_handle_table.c tests/handle_revoke_test.c -o .build/handle_revoke_test
 	.build/handle_revoke_test
+	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_test.c -o .build/app_test
+	.build/app_test
 asan:
 	$(MAKE) test CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer"
+tsan:
+	mkdir -p .build
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=thread -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_test.c -o .build/app_test_tsan
+	.build/app_test_tsan
 clean:
 	rm -rf .build
