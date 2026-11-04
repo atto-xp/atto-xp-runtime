@@ -67,6 +67,19 @@ int main(void) {
   assert(!pthread_create(&threads[1],0,concurrent_check,&t));
   assert(!pthread_join(threads[0],0));
   assert(!pthread_join(threads[1],0));
+  /* A one-handle revocation must synchronously fence new access/pins,
+   * without breaking completion of an already authorized in-flight pin. */
+  assert(axp_table_revoke(&t,other,1,next_h)==AXP_H_DENIED);
+  assert(axp_table_check(&t,next,1,next_h)==AXP_H_OK);
+  axp_pin_ticket in_flight={0}, denied_pin={0};
+  assert(axp_table_pin(&t,next,1,next_h,&in_flight)==AXP_H_OK);
+  assert(axp_table_revoke(&t,next,1,next_h)==AXP_H_OK);
+  assert(axp_table_revoke(&t,next,1,next_h)==AXP_H_STALE);
+  assert(axp_table_check(&t,next,1,next_h)==AXP_H_STALE);
+  assert(axp_table_pin(&t,next,1,next_h,&denied_pin)==AXP_H_STALE);
+  assert(axp_table_unpin(&t,in_flight)==AXP_H_OK);
+  assert(axp_table_unpin(&t,in_flight)==AXP_H_STALE);
+  assert(axp_table_destroy(&t)==AXP_H_BUSY);
   assert(axp_table_close_scene(&t,2,12)==AXP_H_OK);
   assert(axp_table_destroy(&t)==AXP_H_OK);
   puts("handle-table host reference: PASS (not native UI or guest)");
