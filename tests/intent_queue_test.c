@@ -46,7 +46,10 @@ int main(void) {
   x.request_id=2;x.delta=1000001;
   assert(axp_q_enqueue(&q,&table,x)==AXP_Q_INVALID);
   /* Only data is transported. Worker cannot drain or run a UI callback. */
-  wrong_thread_args worker={&q,&table,{0},AXP_Q_OK};
+  wrong_thread_args worker={0};
+  worker.queue=&q;
+  worker.table=&table;
+  worker.status=AXP_Q_OK;
   pthread_t thread;
   assert(!pthread_create(&thread,0,wrong_thread_take,&worker));
   assert(!pthread_join(thread,0));
