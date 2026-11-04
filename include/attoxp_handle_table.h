@@ -47,6 +47,10 @@ axp_h_status axp_table_pin(axp_handle_table *table, axp_principal owner,
                            uint32_t kind, axp_handle token, axp_pin_ticket *out_pin);
 axp_h_status axp_table_unpin(axp_handle_table *table, axp_pin_ticket pin);
 /* Closing is terminal for an (app,scene) identity. Recreated scenes need new ID. */
+/* Revoke a single handle synchronously, retaining its slot until scene close.
+ * Existing pin tickets can settle; new pins/access are rejected. */
+axp_h_status axp_table_revoke(axp_handle_table *table, axp_principal owner,
+                              uint32_t kind, axp_handle token);
 axp_h_status axp_table_close_scene(axp_handle_table *table,
                                   uint64_t app, uint64_t scene);
 axp_h_status axp_table_destroy(axp_handle_table *table);

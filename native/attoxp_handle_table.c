@@ -132,6 +132,20 @@ axp_h_status axp_table_unpin(axp_handle_table *t, axp_pin_ticket pin) {
   }
   pthread_mutex_unlock(&t->mu); return s;
 }
+axp_h_status axp_table_revoke(axp_handle_table *t, axp_principal owner,
+                              uint32_t kind, axp_handle token) {
+  if (!t) return AXP_H_INVALID;
+  pthread_mutex_lock(&t->mu);
+  const axp_h_status status=check_locked(t,owner,kind,token);
+  if (status==AXP_H_OK) {
+    axp_entry *e=find_slot(t,token);
+    /* Retain occupied identity to allow eventual scene-wide tombstone.
+     * In-flight pin tickets still settle, but access is immediately fenced. */
+    e->live=0;
+  }
+  pthread_mutex_unlock(&t->mu);
+  return status;
+}
 axp_h_status axp_table_close_scene(axp_handle_table *t,
                                     uint64_t app, uint64_t scene) {
   if (!t || !app || !scene) return AXP_H_INVALID;
