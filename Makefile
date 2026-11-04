@@ -14,6 +14,8 @@ test:
 	.build/formal_handle_traces
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/handle_revoke_test.c -o .build/handle_revoke_test
 	.build/handle_revoke_test
+	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c native/attoxp_ui_intent_queue.c tests/intent_queue_test.c -o .build/intent_queue_test
+	.build/intent_queue_test
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/actor_revoke_race_test.c -o .build/actor_revoke_race_test
 	.build/actor_revoke_race_test
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/nonce_retirement_test.c -o .build/nonce_retirement_test
