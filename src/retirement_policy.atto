@@ -1,0 +1,23 @@
+// Source-only retirement oracle. The host must actually fence callbacks
+// under synchronization and prove no borrowed native pointer is exposed.
+define module retirement_policy as
+  pub fnc may_recycle(bool scene_closed, int pins, int callbacks,
+                      int generation, bool generation_exhausted): bool {
+    return scene_closed && pins == 0 && callbacks == 0 &&
+      generation > 0 && !generation_exhausted;
+  }
+  pub fnc may_dispatch(bool app_active, bool scene_active,
+                       bool owner_matches, bool generation_matches,
+                       bool queue_has_capacity): bool {
+    return app_active && scene_active && owner_matches &&
+      generation_matches && queue_has_capacity;
+  }
+  pub fnc self_check(): bool {
+    return may_recycle(true,0,0,7,false) &&
+      !may_recycle(true,1,0,7,false) &&
+      !may_recycle(true,0,1,7,false) &&
+      !may_recycle(true,0,0,7,true) &&
+      may_dispatch(true,true,true,true,true) &&
+      !may_dispatch(true,true,true,false,true);
+  }
+end

@@ -1,0 +1,17 @@
+// Native runtime handle-level revocation reference.
+define module revoke_policy as
+  pub fnc may_access(bool handle_live, bool scene_live,
+                     bool owner_current, bool generation_current): bool {
+    return handle_live && scene_live &&
+      owner_current && generation_current;
+  }
+  pub fnc may_settle(bool pin_ticket_active, bool same_generation): bool {
+    return pin_ticket_active && same_generation;
+  }
+  pub fnc self_check(): bool {
+    return may_access(true,true,true,true) &&
+      !may_access(false,true,true,true) &&
+      may_settle(true,true) &&
+      !may_settle(false,true);
+  }
+end
