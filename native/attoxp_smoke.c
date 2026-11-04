@@ -19,6 +19,10 @@ void axp_smoke_begin(axp_smoke *s, const axp_smoke_script *script) {
 axp_smoke_status axp_smoke_tick(axp_smoke *s, axp_app *app, const axp_smoke_driver *d) {
   if (s->status != AXP_SMOKE_RUNNING) return s->status;
   if (axp_app_quarantined(app)) return fail(s, "quarantined", NULL);
+  if (d->ready && s->step == 0 && !d->ready(d->ctx)) {
+    if (++s->waited_ticks >= AXP_SMOKE_READY_TICKS) return fail(s, "never became visible", NULL);
+    return AXP_SMOKE_RUNNING;
+  }
   /* Only the native click is asynchronous; wait for it to commit. */
   if (axp_app_pending_events(app) != 0) return AXP_SMOKE_RUNNING;
 

@@ -1,6 +1,7 @@
 /* Runs the runtime against hostile C guests and a recording adapter. Everything
  * a real guest or native callback could do wrong has a case here. */
 #include "../include/attoxp_app.h"
+#include "../include/attoxp_smoke.h"
 #include "attoxp_wire_v1.h"
 #include <assert.h>
 #include <pthread.h>
@@ -413,6 +414,49 @@ static void test_concurrent_press(void) {
   finish(a);
 }
 
+/* A run may not begin until the platform says the app is on screen. */
+static int ready_after;
+static int fake_ready(void *ctx) { (void)ctx; return ready_after-- <= 0; }
+static int no_press(void *ctx, uint32_t node) { (void)ctx; (void)node; return 0; }
+static int reads_seen;
+static int count_read(void *ctx, uint32_t node, char *out, size_t cap) {
+  (void)ctx; (void)node; (void)cap; reads_seen++; strcpy(out, "n=0"); return 1;
+}
+static void test_smoke_waits_for_visibility(void) {
+  static const axp_smoke_step steps[] = {{AXP_SMOKE_EXPECT, 2, "n=0"}, {AXP_SMOKE_END, 0, 0}};
+  rec r; axp_app *a = make(&r, &GOOD);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  const axp_smoke_script script = {"t", steps, 1, axp_app_trace(a)};
+  axp_smoke_driver d = {NULL, no_press, count_read, fake_ready};
+  axp_smoke smoke;
+
+  /* Becomes visible on the fourth tick: nothing is read before that. */
+  ready_after = 3; reads_seen = 0;
+  axp_smoke_begin(&smoke, &script);
+  for (int i = 0; i < 3; ++i) {
+    assert(axp_smoke_tick(&smoke, a, &d) == AXP_SMOKE_RUNNING);
+    assert(reads_seen == 0);
+  }
+  axp_smoke_status status;
+  while ((status = axp_smoke_tick(&smoke, a, &d)) == AXP_SMOKE_RUNNING) {}
+  assert(status == AXP_SMOKE_PASS && reads_seen == 1);
+
+  /* Never visible: fails instead of passing or hanging. */
+  ready_after = 1 << 30; reads_seen = 0;
+  axp_smoke_begin(&smoke, &script);
+  uint32_t ticks = 0;
+  while ((status = axp_smoke_tick(&smoke, a, &d)) == AXP_SMOKE_RUNNING) ticks++;
+  assert(status == AXP_SMOKE_FAIL && reads_seen == 0 && ticks == AXP_SMOKE_READY_TICKS - 1);
+  assert(strstr(smoke.message, "never became visible"));
+
+  /* No gate, as in host harnesses, starts straight away. */
+  d.ready = NULL; reads_seen = 0;
+  axp_smoke_begin(&smoke, &script);
+  while ((status = axp_smoke_tick(&smoke, a, &d)) == AXP_SMOKE_RUNNING) {}
+  assert(status == AXP_SMOKE_PASS && reads_seen == 1);
+  finish(a);
+}
+
 int main(void) {
   test_happy_path();
   test_trace_is_deterministic_despite_random_tokens();
@@ -428,6 +472,7 @@ int main(void) {
   test_long_running_scene_rebuilds_buttons();
   test_submit_abi();
   test_concurrent_press();
+  test_smoke_waits_for_visibility();
   puts("app runtime tests: PASS");
   return 0;
 }
