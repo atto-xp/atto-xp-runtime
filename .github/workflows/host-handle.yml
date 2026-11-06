@@ -60,6 +60,26 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           .build/native_mutations quiescence
+      - name: SMT handle authority, pin settlement, and weakened-owner witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          version="$(z3 -version)"
+          test "$version" = 'Z3 version 4.8.12 - 64 bit' || {
+            echo "Unreviewed SMT solver version $version" >&2
+            exit 78
+          }
+          sha256sum "$(command -v z3)"
+          observed="$(z3 -smt2 formal/handle_authority_invariants.smt2)"
+          expected="$(printf 'unsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\nsat')"
+          if [ "$observed" != "$expected" ]; then
+            echo "Unexpected proof or mutant witness outcomes" >&2
+            printf '%s\n' "$observed" >&2
+            exit 1
+          fi
+          printf 'SMT_ABSTRACT_REFERENCE=PASS\nNATIVE_SOURCE_REFINEMENT=SEPARATE\nATTO_GUEST_EXECUTION=NOT_EXECUTED\n'
       - name: ASan and UBSan host reference
         run: make asan
       - name: App runtime under TSan
