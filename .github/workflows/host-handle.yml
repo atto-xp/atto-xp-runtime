@@ -18,6 +18,31 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Compile and execute native host reference (NOT UI guest)
         run: make test
+      - name: Negative control - production revoke-fence mutation must be detected
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          python3 - <<'PY'
+          from pathlib import Path
+          src=Path('native/attoxp_handle_table.c').read_text()
+          needle='    e->live=0;\n    e->revoked=1;'
+          assert src.count(needle)==1, 'production revoke guard changed'
+          Path('.build/mutant_handle.c').write_text(src.replace(
+              needle,'    e->live=1;\n    e->revoked=1;',1))
+          PY
+          cc -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG -pthread \
+            .build/mutant_handle.c tests/production_refinement.c -o .build/mutant_refinement
+          set +e
+          (ulimit -c 0; timeout 20s .build/mutant_refinement) > .build/mutant.log 2>&1
+          outcome=$?
+          set -e
+          if [ "$outcome" -eq 0 ] || [ "$outcome" -eq 124 ]; then
+            echo "ERROR: production revoke mutant was not rejected" >&2
+            cat .build/mutant.log >&2
+            exit 1
+          fi
+          grep -F 'Assertion' .build/mutant.log
       - name: ASan and UBSan host reference
         run: make asan
       - name: App runtime under TSan
