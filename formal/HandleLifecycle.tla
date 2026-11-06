@@ -43,7 +43,7 @@ Close ==
   /\ lifecycle # "closed"
   /\ lifecycle' = "closed"
   /\ lastGrant' = FALSE
-  /\ UNCHANGED <<pins, completed>>
+  /\ UNCHANGED <<pins, completed, issued>>
 
 Next == Check \/ Pin \/ Unpin \/ Revoke \/ Close
 Spec == Init /\ [][Next]_vars
