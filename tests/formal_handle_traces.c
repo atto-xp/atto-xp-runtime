@@ -18,7 +18,7 @@ static void check_trace(unsigned encoded) {
   const axp_principal owner = {1, 11, 7}, foreign = {1, 11, 8};
   const uint64_t nonce_hi = 1001, nonce_lo = 2002;
   axp_handle handle = {0};
-  axp_pin_ticket claims[DEPTH] = {{0}};
+  axp_pin_ticket claims[DEPTH]; /* Each ticket is assigned before use. */
   unsigned pins = 0;
   int live = 1, closed = 0;
   assert(axp_table_init(&table) == AXP_H_OK);
