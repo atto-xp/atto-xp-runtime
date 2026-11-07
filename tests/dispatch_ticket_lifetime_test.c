@@ -10,14 +10,17 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { MAX_TEST_POSTS = 64, PRODUCERS = 4, POSTS_EACH = 10 };
+enum { MAX_TEST_POSTS = 128, PRODUCERS = 4, POSTS_EACH = 10 };
 typedef struct {
   view_record recorder;
   pthread_t ui;
   pthread_mutex_t mu;
+  pthread_cond_t posted_cv;
   axp_dispatch_ticket *scheduled[MAX_TEST_POSTS];
   unsigned posted;
   unsigned legacy_posts;
+  unsigned quarantine_count;
+  axp_ui_result quarantine_reason;
 } ticket_host;
 
 static int check_ui(void *ctx) {
@@ -32,6 +35,7 @@ static void post_ticket(void *ctx, axp_dispatch_ticket *ticket) {
   assert(pthread_mutex_lock(&h->mu) == 0);
   assert(h->posted < MAX_TEST_POSTS);
   h->scheduled[h->posted++] = ticket; /* accepts strong ownership */
+  assert(pthread_cond_signal(&h->posted_cv) == 0);
   assert(pthread_mutex_unlock(&h->mu) == 0);
 }
 static axp_ui_result cnode(void *ctx,uint32_t id,uint32_t kind,
@@ -49,15 +53,19 @@ static void cdone(void *ctx,uint64_t revision) {
   committed(&((ticket_host *)ctx)->recorder,revision);
 }
 static void qdone(void *ctx,axp_ui_result why) {
-  quarantined(&((ticket_host *)ctx)->recorder,why);
+  ticket_host *h=ctx;
+  ++h->quarantine_count;
+  h->quarantine_reason=why;
 }
 static void init_host(ticket_host *h) {
   memset(h,0,sizeof *h);
   h->ui = pthread_self();
   assert(pthread_mutex_init(&h->mu,NULL) == 0);
+  assert(pthread_cond_init(&h->posted_cv,NULL) == 0);
   probe.mode=PROBE_NONE;
 }
 static void drop_host(ticket_host *h) {
+  assert(pthread_cond_destroy(&h->posted_cv) == 0);
   assert(pthread_mutex_destroy(&h->mu) == 0);
 }
 static axp_adapter_v2 mk_adapter(ticket_host *h) {
@@ -194,7 +202,247 @@ static void test_reject_null_v2_post(void) {
   assert(app==NULL);
   drop_host(&host);
 }
+/* 32 deterministic schedule orderings: 16 cancel/settle outcome masks,
+ * each in forward and reverse ticket order. This detects the former bug
+ * where cancellation dropped the refcount but a different ticket's bulk
+ * drain executed the cancelled action. */
+static void test_cancel_settle_schedule_matrix(void) {
+  unsigned cases=0;
+  for (unsigned reverse=0;reverse<2;reverse++) {
+    for (unsigned mask=0;mask<16;mask++) {
+      ticket_host host;init_host(&host);
+      axp_app *a=mk_app(&host);
+      assert(axp_app_start(a)==AXP_UI_OK);
+      const axp_ui_handle_v1 token=host.recorder.button;
+      for (unsigned i=0;i<4;i++)
+        assert(axp_app_press(a,token)==AXP_UI_QUEUED);
+      assert(host.posted==4 && axp_app_pending_dispatches(a)==4);
+      assert(axp_app_pending_events(a)==4);
+      /* Bulk app_drain is intentionally forbidden for v2. It would let
+       * a different pending ticket run the action being cancelled. */
+      assert(axp_app_drain(a)==AXP_UI_UNSUPPORTED);
+      assert(axp_app_state(a)==0 && axp_app_pending_events(a)==4);
+      unsigned updates=0;
+      for (unsigned step=0;step<4;step++) {
+        const unsigned which=reverse ? 3-step : step;
+        if ((mask & (1u<<which))!=0) {
+          assert(axp_dispatch_settle(host.scheduled[which])==AXP_UI_OK);
+          ++updates;
+        } else {
+          axp_dispatch_cancel(host.scheduled[which]);
+        }
+        assert(axp_app_pending_dispatches(a)==3-step);
+        assert(axp_app_pending_events(a)==3-step);
+        assert(axp_app_state(a)==(int64_t)updates);
+        assert(axp_app_revision(a)==updates+1);
+        assert(host.recorder.commits==updates+1);
+      }
+      char expected[8];
+      int n=snprintf(expected,sizeof expected,"n=%u",updates);
+      assert(n>0 && (size_t)n<sizeof expected);
+      assert(!strcmp(host.recorder.text,expected));
+      assert(host.quarantine_count==0);
+      assert(axp_app_close(a)==AXP_UI_OK);
+      axp_app_destroy(a);
+      drop_host(&host);
+      cases++;
+    }
+  }
+  assert(cases==32);
+  puts("ATTOXP_V2_CANCEL_SETTLE_INTERLEAVINGS=32_PASS");
+}
+
+/* Releasing one callback ticket must free its bounded FIFO slot without
+ * causing a different ticket to consume a withdrawn event. */
+static void test_full_queue_cancel_then_reenqueue(void) {
+  ticket_host host;init_host(&host);
+  axp_app *a=mk_app(&host);
+  assert(axp_app_start(a)==AXP_UI_OK);
+  const axp_ui_handle_v1 token=host.recorder.button;
+  for (unsigned i=0;i<64;i++)
+    assert(axp_app_press(a,token)==AXP_UI_QUEUED);
+  assert(host.posted==64 && axp_app_pending_events(a)==64);
+  assert(axp_app_press(a,token)==AXP_UI_QUOTA);
+  assert(host.posted==64 && axp_app_pending_dispatches(a)==64);
+  axp_dispatch_cancel(host.scheduled[0]);
+  assert(axp_app_pending_events(a)==63);
+  assert(axp_app_pending_dispatches(a)==63);
+  assert(axp_app_press(a,token)==AXP_UI_QUEUED);
+  assert(host.posted==65 && axp_app_pending_events(a)==64);
+  /* The 64 remaining claims are independent; processing the newly posted
+   * event may not execute the other 63 events. */
+  assert(axp_dispatch_settle(host.scheduled[64])==AXP_UI_OK);
+  assert(axp_app_state(a)==1 && axp_app_pending_events(a)==63);
+  assert(axp_app_pending_dispatches(a)==63);
+  for (unsigned i=1;i<64;i++) axp_dispatch_cancel(host.scheduled[i]);
+  assert(axp_app_pending_dispatches(a)==0);
+  assert(axp_app_pending_events(a)==0);
+  assert(axp_app_state(a)==1 && host.recorder.commits==2);
+  assert(!strcmp(host.recorder.text,"n=1"));
+  assert(axp_app_close(a)==AXP_UI_OK);
+  axp_app_destroy(a);
+  drop_host(&host);
+  puts("ATTOXP_V2_CANCEL_FREES_EXACT_QUEUE_SLOT=PASS");
+}
+
+/* Failure in the first guest transition quarantines and cancels every
+ * remaining pending event. Settling a later ticket must not run the guest. */
+static int64_t bad_second_view_count(int64_t state) {
+  return state==0 ? 3 : INT64_MAX;
+}
+static void test_quarantine_fences_pending_tickets(void) {
+  ticket_host host;init_host(&host);
+  axp_adapter_v2 adapter=mk_adapter(&host);
+  axp_guest_v1 guest=GUEST;
+  guest.node_count=bad_second_view_count;
+  axp_app *a=NULL;
+  assert(axp_app_create(&guest,&adapter.base,&a)==AXP_UI_OK);
+  assert(axp_app_start(a)==AXP_UI_OK);
+  const axp_ui_handle_v1 token=host.recorder.button;
+  assert(axp_app_press(a,token)==AXP_UI_QUEUED);
+  assert(axp_app_press(a,token)==AXP_UI_QUEUED);
+  assert(axp_app_pending_dispatches(a)==2);
+  assert(axp_dispatch_settle(host.scheduled[0])==AXP_UI_QUARANTINED);
+  assert(axp_app_quarantined(a));
+  assert(axp_app_failure(a)==AXP_UI_QUOTA);
+  assert(host.quarantine_count==1 && host.quarantine_reason==AXP_UI_QUOTA);
+  assert(axp_app_pending_events(a)==0);
+  assert(axp_app_pending_dispatches(a)==1);
+  assert(axp_dispatch_settle(host.scheduled[1])==AXP_UI_QUARANTINED);
+  assert(axp_app_pending_dispatches(a)==0);
+  assert(host.recorder.commits==1 && !strcmp(host.recorder.text,"n=0"));
+  assert(host.quarantine_count==1);
+  assert(axp_app_press(a,token)==AXP_UI_QUARANTINED);
+  assert(axp_app_close(a)==AXP_UI_OK);
+  axp_app_destroy(a);
+  drop_host(&host);
+  puts("ATTOXP_V2_QUARANTINE_FENCES_PENDING_TICKETS=PASS");
+}
+
+static void test_cancel_before_owner_destroy(void) {
+  ticket_host host;init_host(&host);
+  axp_app *a=mk_app(&host);
+  assert(axp_app_start(a)==AXP_UI_OK);
+  assert(axp_app_press(a,host.recorder.button)==AXP_UI_QUEUED);
+  assert(axp_app_pending_events(a)==1);
+  axp_dispatch_cancel(host.scheduled[0]);
+  assert(axp_app_pending_events(a)==0);
+  assert(axp_app_pending_dispatches(a)==0);
+  assert(axp_app_drain(a)==AXP_UI_UNSUPPORTED);
+  assert(axp_app_state(a)==0 && host.recorder.commits==1);
+  assert(axp_app_close(a)==AXP_UI_OK);
+  axp_app_destroy(a);
+  drop_host(&host);
+}
+
+/* Post-vs-close is legal: close must revoke admissions even when a producer
+ * is in the middle of scheduling a ticket. Destroy waits for producer
+ * threads to join, then outstanding tickets retain the native allocation. */
+static void *produce_during_close(void *ctx) {
+  producer *p=ctx;
+  for (unsigned i=0;i<POSTS_EACH;i++) {
+    axp_ui_result result=axp_app_press(p->app,p->token);
+    assert(result==AXP_UI_QUEUED || result==AXP_UI_CLOSED_SCENE ||
+           result==AXP_UI_QUOTA);
+  }
+  return NULL;
+}
+static void test_close_race_with_producers(void) {
+  for (unsigned repeat=0;repeat<20;repeat++) {
+    ticket_host host;init_host(&host);
+    axp_app *a=mk_app(&host);
+    assert(axp_app_start(a)==AXP_UI_OK);
+    producer p={a,host.recorder.button};
+    pthread_t threads[PRODUCERS];
+    for(unsigned i=0;i<PRODUCERS;i++)
+      assert(pthread_create(&threads[i],NULL,produce_during_close,&p)==0);
+    assert(pthread_mutex_lock(&host.mu)==0);
+    while(host.posted==0)
+      assert(pthread_cond_wait(&host.posted_cv,&host.mu)==0);
+    assert(pthread_mutex_unlock(&host.mu)==0);
+    assert(axp_app_close(a)==AXP_UI_OK);
+    for(unsigned i=0;i<PRODUCERS;i++)
+      assert(pthread_join(threads[i],NULL)==0);
+    assert(axp_app_pending_events(a)==0);
+    assert(host.posted>0 && host.posted<=PRODUCERS*POSTS_EACH);
+    assert(axp_app_pending_dispatches(a)==host.posted);
+    axp_app_destroy(a);
+    for(unsigned i=0;i<host.posted;i++)
+      axp_dispatch_cancel(host.scheduled[i]);
+    assert(host.recorder.commits==1 && !strcmp(host.recorder.text,"n=0"));
+    drop_host(&host);
+  }
+  puts("ATTOXP_V2_PRODUCER_VS_CLOSE_RACES=20_PASS");
+}
+
+/* Cancellation and settlement on DIFFERENT tickets may race safely. A
+ * double-use of the SAME raw pointer remains outside the v2 contract. */
+static void test_cancel_parallel_with_one_live_settlement(void) {
+  for(unsigned repeat=0;repeat<20;repeat++) {
+    ticket_host host;init_host(&host);
+    axp_app *a=mk_app(&host);
+    assert(axp_app_start(a)==AXP_UI_OK);
+    for(unsigned i=0;i<5;i++)
+      assert(axp_app_press(a,host.recorder.button)==AXP_UI_QUEUED);
+    release_range r={host.scheduled,1,5};
+    pthread_t cancel_worker;
+    assert(pthread_create(&cancel_worker,NULL,release_background,&r)==0);
+    assert(axp_dispatch_settle(host.scheduled[0])==AXP_UI_OK);
+    assert(pthread_join(cancel_worker,NULL)==0);
+    assert(axp_app_pending_events(a)==0 &&
+           axp_app_pending_dispatches(a)==0);
+    assert(axp_app_state(a)==1 && axp_app_revision(a)==2);
+    assert(host.recorder.commits==2 &&
+           !strcmp(host.recorder.text,"n=1"));
+    assert(axp_app_close(a)==AXP_UI_OK);
+    axp_app_destroy(a);
+    drop_host(&host);
+  }
+  puts("ATTOXP_V2_DISTINCT_TICKET_CANCEL_SETTLE_RACES=20_PASS");
+}
+
+/* Calling settlement from an in-progress guest reducer is rejected without
+ * consuming its ticket. The UI can subsequently settle that ticket. */
+static axp_dispatch_ticket *inner_ticket;
+static axp_ui_result inner_result;
+static int64_t update_with_inner_settle(int64_t state,int64_t action) {
+  if (inner_ticket) inner_result=axp_dispatch_settle(inner_ticket);
+  return guest_update(state,action);
+}
+static void test_reentrant_settle_preserves_ticket(void) {
+  ticket_host host;init_host(&host);
+  axp_guest_v1 g=GUEST;
+  g.update=update_with_inner_settle;
+  axp_adapter_v2 adapter=mk_adapter(&host);
+  axp_app *a=NULL;
+  assert(axp_app_create(&g,&adapter.base,&a)==AXP_UI_OK);
+  assert(axp_app_start(a)==AXP_UI_OK);
+  for(unsigned i=0;i<2;i++)
+    assert(axp_app_press(a,host.recorder.button)==AXP_UI_QUEUED);
+  inner_ticket=host.scheduled[1];
+  inner_result=AXP_UI_OK;
+  assert(axp_dispatch_settle(host.scheduled[0])==AXP_UI_OK);
+  assert(inner_result==AXP_UI_REENTRANT);
+  assert(axp_app_pending_dispatches(a)==1 &&
+         axp_app_pending_events(a)==1 && axp_app_state(a)==1);
+  inner_ticket=NULL;
+  assert(axp_dispatch_settle(host.scheduled[1])==AXP_UI_OK);
+  assert(axp_app_pending_events(a)==0 && axp_app_pending_dispatches(a)==0);
+  assert(axp_app_state(a)==2 && axp_app_revision(a)==3);
+  assert(!strcmp(host.recorder.text,"n=2"));
+  assert(axp_app_close(a)==AXP_UI_OK);
+  axp_app_destroy(a);
+  drop_host(&host);
+  puts("ATTOXP_V2_REENTRANT_SETTLE_PRESERVES_OWNERSHIP=PASS");
+}
 int main(void) {
+  test_reentrant_settle_preserves_ticket();
+  test_cancel_parallel_with_one_live_settlement();
+  test_close_race_with_producers();
+  test_cancel_settle_schedule_matrix();
+  test_full_queue_cancel_then_reenqueue();
+  test_quarantine_fences_pending_tickets();
+  test_cancel_before_owner_destroy();
   test_reject_null_v2_post();
   test_v1_binary_compatibility();
   test_wrong_thread_keeps_claim();
