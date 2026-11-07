@@ -22,8 +22,11 @@ int __wrap_pthread_mutex_init(pthread_mutex_t *mutex,
   return __real_pthread_mutex_init(mutex, attrs);
 }
 int __wrap_pthread_mutex_destroy(pthread_mutex_t *mutex) {
-  ++destroy_calls;
-  return __real_pthread_mutex_destroy(mutex);
+  /* Count only a *successful* release. Merely calling pthread_mutex_destroy
+   * is insufficient when it returns EBUSY or EINVAL. */
+  const int status=__real_pthread_mutex_destroy(mutex);
+  if(status==0) ++destroy_calls;
+  return status;
 }
 int __wrap_getentropy(void *bytes, size_t length) {
   (void)bytes;
