@@ -360,7 +360,11 @@ static axp_ui_result render(axp_app *a) {
 
 axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
                              axp_app **out) {
-  if (!guest || !adapter || !out ||
+  if (!out) return AXP_UI_BAD_ARGUMENT;
+  /* On every failure, the caller must never retain a stale app pointer.
+   * Do this before guest/adapter validation and before allocating resources. */
+  *out = NULL;
+  if (!guest || !adapter ||
       (adapter->struct_size != sizeof *adapter &&
        adapter->struct_size != sizeof(axp_adapter_v2)) ||
       adapter->reserved_zero != 0)

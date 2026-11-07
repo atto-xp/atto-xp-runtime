@@ -49,6 +49,163 @@ jobs:
           grep -Fx 'ATTOXP_V2_CANCEL_FREES_EXACT_QUEUE_SLOT=PASS' .build/dispatch-ticket-lifetime.log
           grep -Fx 'ATTOXP_V2_QUARANTINE_FENCES_PENDING_TICKETS=PASS' .build/dispatch-ticket-lifetime.log
           grep -Fx 'ATTOXP_COMPILER_PRODUCED_GUEST=NOT_EXECUTED' .build/dispatch-ticket-lifetime.log
+      - name: Compile and run 256 mixed-action ticket schedules
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c native/attoxp_app.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/dispatch_ticket_mixed_actions_test.c -o .build/mixed_actions
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            .build/mixed_actions | tee .build/mixed-actions.log
+          grep -Fx 'ATTOXP_V2_MIXED_ACTION_SETTLE_CANCEL_256_PASS' .build/mixed-actions.log
+          grep -Fx 'ATTOXP_MIXED_ACTION_GUEST_CLASS=HOST_C_ONLY' .build/mixed-actions.log
+      - name: Inject native constructor failures and verify exact resource unwinding
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+            -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
+            -Wl,--wrap=getentropy \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c native/attoxp_app.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/create_failure_cleanup_test.c -o .build/create_failure_cleanup
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            .build/create_failure_cleanup | tee .build/create_failure_cleanup.log
+          grep -Fx 'ATTOXP_CREATE_OUT_NULL_ON_FAILURE=PASS' .build/create_failure_cleanup.log
+          grep -Fx 'ATTOXP_CREATE_PARTIAL_INIT_UNWINDS_MUTEXES=PASS' \
+            .build/create_failure_cleanup.log
+          grep -Fx 'ATTOXP_ENTROPY_FAILURE_CLEANUP=PASS' .build/create_failure_cleanup.log
+      - name: Kill production constructor table-cleanup deletion mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$PWD/include" "$work/include"
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          python3 - "$work/native/attoxp_app.c" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          s=p.read_text()
+          needle='(void)axp_table_destroy(&a->table);'
+          assert s.count(needle)==1, 'constructor cleanup source changed'
+          p.write_text(s.replace(needle,'(void)0;'))
+          PY
+          clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
+            -Wl,--wrap=getentropy \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/create_failure_cleanup_test.c -o "$work/ctor-mutant"
+          status=0
+          "$work/ctor-mutant" >"$work/ctor-mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then echo 'ATTOXP_CTOR_TABLE_CLEANUP_MUTANT_SURVIVED' >&2; exit 1; fi
+          grep -F 'Assertion' "$work/ctor-mutant.log"
+          echo 'ATTOXP_CTOR_TABLE_CLEANUP_MUTATION_KILLED=PASS'
+      - name: Kill production per-ticket action substitution under mixed buttons
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$PWD/include" "$work/include"
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          python3 - "$work/native/attoxp_app.c" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          s=p.read_text()
+          needle='if (token) *token = a->queue[slot];'
+          assert s.count(needle)==1, 'dispatch selection source changed'
+          p.write_text(s.replace(needle, 'if (token) *token = a->queue[a->queue_head];'))
+          PY
+          clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/dispatch_ticket_mixed_actions_test.c -o "$work/mixed-mutant"
+          status=0
+          "$work/mixed-mutant" >"$work/mixed-mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then echo 'ATTOXP_MIXED_ACTION_TOKEN_SWAP_MUTANT_SURVIVED' >&2; exit 1; fi
+          grep -F 'Assertion' "$work/mixed-mutant.log"
+          echo 'ATTOXP_MIXED_ACTION_TOKEN_SWAP_MUTATION_KILLED=PASS'
+      - name: Kill constructor output-null admission mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$PWD/include" "$work/include"
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          python3 - "$work/native/attoxp_app.c" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          s=p.read_text()
+          needle='  *out = NULL;'
+          assert s.count(needle)==1, 'output zeroing source changed'
+          p.write_text(s.replace(needle,'  (void)out;'))
+          PY
+          clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
+            -Wl,--wrap=getentropy \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/create_failure_cleanup_test.c -o "$work/ctor-out-mutant"
+          status=0
+          "$work/ctor-out-mutant" >"$work/out-mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then echo 'ATTOXP_CTOR_OUT_NULL_MUTANT_SURVIVED' >&2; exit 1; fi
+          grep -F 'Assertion' "$work/out-mutant.log"
+          echo 'ATTOXP_CTOR_OUT_NULL_MUTATION_KILLED=PASS'
+      - name: Kill constructor partial-mutex cleanup deletion mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$PWD/include" "$work/include"
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          python3 - "$work/native/attoxp_app.c" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          s=p.read_text()
+          needle='  if (axp_table_init(&a->table) != AXP_H_OK) {\n    (void)axp_mutex_destroy(&a->queue_mu);'
+          assert s.count(needle)==1, 'constructor partial cleanup anchor drift'
+          p.write_text(s.replace(needle,
+            '  if (axp_table_init(&a->table) != AXP_H_OK) {\n    (void)0;'))
+          PY
+          clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
+            -Wl,--wrap=getentropy \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/create_failure_cleanup_test.c -o "$work/partial-mutant"
+          status=0
+          "$work/partial-mutant" >"$work/partial-mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then echo 'ATTOXP_CTOR_PARTIAL_MUTEX_MUTANT_SURVIVED' >&2; exit 1; fi
+          grep -F 'Assertion' "$work/partial-mutant.log"
+          echo 'ATTOXP_CTOR_PARTIAL_MUTEX_CLEANUP_MUTATION_KILLED=PASS'
       - name: Kill production-source mutation that drops dispatch lifetime refcount
         shell: bash
         run: |

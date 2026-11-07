@@ -127,3 +127,46 @@ race test is not proof that all races have been excluded.
 
 Evidence remains native production C with a synthetic C guest, NOT an actual
 AttoLang compiler-produced guest or physical Android/iOS/desktop UI.
+
+## Constructor failure safety and mixed-action action identity (audit wave)
+
+The native constructor's previous one-expression failure handler simply
+freed the app allocation, even if its queue mutex and handle-table mutex had
+already been successfully initialized. The audited constructor now sets a
+non-null caller's output pointer to NULL before admission, initializes native
+resources in discrete stages, and unwinds each completed stage in reverse
+order on initialization failure. The new real-production-C fault harness uses
+GNU linker wrappers to deliberately fail the first mutex initialization,
+second mutex initialization, or native getentropy call. It asserts exactly
+which mutexes were created/destroyed and that no stale app pointer escapes.
+The workflow includes **three constructor cleanup/output source mutants**:
+skipping handle-table destruction, skipping output initialization, and
+skipping queue mutex cleanup after failed handle-table initialization.
+A mutation is considered
+killed only when the executable native assertions fail. This is native
+host-only evidence, not an official .atto compiler test.
+
+Earlier tests relied on one increment button and so could not establish
+correct per-ticket action selection. The added mixed-action fixture exposes
+two buttons with distinct action values 1 and 2, and a noncommutative reducer
+`state = state * 5 + action`. It runs **256 deterministic settle/cancel
+scenarios** with per-transition state, revision, pending-count and actual
+recorded text assertions. A real production-source mutation that substitutes
+the queue head's action for the chosen ticket's action must fail the fixture.
+
+**Explicit event ordering:** The current v2 API executes updates in the
+order tickets are *settled on the UI thread*, not necessarily the original
+press admission order. This choice makes callback scheduling observable. A
+platform adapter needing admission FIFO must enforce its scheduler ordering
+(or introduce a reviewed ordered-settlement protocol); no cross-backend FIFO
+claim is made by this test suite. Canceling an event always removes its own
+queue entry, and no unrelated ticket may execute it.
+
+All of these test cases require actual executed CI steps at the exact latest
+head; `steps=[]` or `steps=null` is runner admission failure, never proof.
+
+The latest CI workflow contains nine explicit real-production-source
+mutations in total: five dispatch-lifetime/cancellation mutations, three
+constructor cleanup/output mutations and one mixed-action wrong-token
+mutation. No mutation is counted as killed unless its exact-head executable
+returns a nonzero status with the required native assertion witness.
