@@ -41,7 +41,7 @@ struct axp_app {
   uint64_t trace;
   uint32_t stale_presses;
   axp_ui_result failure;
-  int started, closed, quarantined, committing, draining;
+  int started, starting, closed, quarantined, committing, draining;
 
   axp_wire_tree tree;
   axp_wire_tree stage;
@@ -374,8 +374,12 @@ axp_ui_result axp_app_start(axp_app *a) {
   if (a->closed) return AXP_UI_CLOSED_SCENE;
   if (a->started) return AXP_UI_BAD_ARGUMENT;
   a->started = 1;
+  /* Protect the entire initial guest init/render from nested close or drain. */
+  a->starting = 1;
   a->state = a->guest.init();
-  return render(a);
+  const axp_ui_result outcome = render(a);
+  a->starting = 0;
+  return outcome;
 }
 
 axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
@@ -402,7 +406,7 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
 axp_ui_result axp_app_drain(axp_app *a) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
-  if (a->draining) return AXP_UI_REENTRANT;
+  if (a->starting || a->draining) return AXP_UI_REENTRANT;
   a->draining = 1;
   axp_ui_result result = AXP_UI_OK;
   for (;;) {
@@ -435,7 +439,8 @@ axp_ui_result axp_app_drain(axp_app *a) {
 axp_ui_result axp_app_close(axp_app *a) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
-  if (a->committing) return AXP_UI_REENTRANT;
+  if (a->committing || a->draining || a->starting)
+    return AXP_UI_REENTRANT;
   if (a->closed) return AXP_UI_CLOSED_SCENE;
   axp_mutex_lock(&a->queue_mu);
   a->closed = 1;

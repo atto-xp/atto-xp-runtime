@@ -1,0 +1,82 @@
+name: AttoXP native guest-turn reentry hardening
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+jobs:
+  native-guest-turn-fence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # pinned v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Bind source HEAD, tree, run and attempt
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          printf 'HEAD=%s\nTREE=%s\nRUN_ID=%s\nATTEMPT=%s\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+      - name: Execute actual runtime C app test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd vendor/attoxp && sha256sum -c SHA256SUMS)
+          make test CC=cc | tee .app-runtime-tests.log
+          grep -F 'app runtime tests: PASS' .app-runtime-tests.log
+      - name: Execute real runtime under Clang ASan UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          make asan CC=clang
+      - name: Weaken real close guard and require guest callback counterexample
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/reentry-mutant
+          cp -a native .build/reentry-mutant/native
+          cp -a include .build/reentry-mutant/include
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path(".build/reentry-mutant/native/attoxp_app.c")
+          source=p.read_text()
+          strict="""if (a->committing || a->draining || a->starting)
+    return AXP_UI_REENTRANT;"""
+          assert source.count(strict)==1
+          p.write_text(source.replace(strict,
+              "if (a->committing) return AXP_UI_REENTRANT;"))
+          PY
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include -pthread \
+            native/attoxp_handle_table.c \
+            .build/reentry-mutant/native/attoxp_app.c \
+            native/attoxp_smoke.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/app_test.c -o .build/reentry-mutant/mutant
+          set +e
+          output="$(ulimit -c 0; .build/reentry-mutant/mutant 2>&1)"
+          code=$?
+          set -e
+          printf '%s\n' "$output"
+          test "$code" -ne 0
+          grep -F 'ATTOXP_GUEST_CLOSE_REENTRY_MUTANT_ADMITTED' <<<"$output"
+          echo 'ATTOXP_REAL_GUEST_REENTRY_SOURCE_MUTATION_CAUGHT'
+      - name: Preserve honest guest proof classification
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          echo 'ATTOXP_PRODUCTION_NATIVE_RUNTIME=EXECUTED'
+          echo 'ATTOXP_OFFICIAL_COMPILER_GENERATED_GUEST=NOT_EXECUTED'

@@ -282,6 +282,57 @@ static void test_reentry_from_inside_a_commit_denied(void) {
   finish(a);
 }
 
+static axp_app *guest_reentry_app;
+static axp_ui_result guest_init_close, guest_init_drain;
+static axp_ui_result guest_count_close, guest_update_close;
+static int guest_count_calls;
+static axp_ui_result guest_try_close(void) {
+  const axp_ui_result s = axp_app_close(guest_reentry_app);
+  if (s != AXP_UI_REENTRANT) {
+    fputs("ATTOXP_GUEST_CLOSE_REENTRY_MUTANT_ADMITTED\n", stderr);
+    fflush(stderr);
+  }
+  return s;
+}
+static int64_t guest_reentry_init(void) {
+  guest_init_close = guest_try_close();
+  guest_init_drain = axp_app_drain(guest_reentry_app);
+  return 0;
+}
+static int64_t guest_reentry_update(int64_t s, int64_t action) {
+  guest_update_close = guest_try_close();
+  return g_update(s, action);
+}
+static int64_t guest_reentry_count(int64_t s) {
+  guest_count_close = guest_try_close();
+  guest_count_calls++;
+  return g_count(s);
+}
+static void test_guest_reentry_during_start_and_drain_denied(void) {
+  axp_guest_v1 guest = GOOD;
+  guest.init = guest_reentry_init;
+  guest.update = guest_reentry_update;
+  guest.node_count = guest_reentry_count;
+  rec r; axp_app *a = make(&r, &guest);
+  guest_reentry_app = a;
+  guest_count_calls = 0;
+  assert(axp_app_start(a) == AXP_UI_OK);
+  assert(guest_init_close == AXP_UI_REENTRANT);
+  assert(guest_init_drain == AXP_UI_REENTRANT);
+  assert(guest_count_close == AXP_UI_REENTRANT);
+  assert(guest_count_calls == 1);
+  assert(!axp_app_quarantined(a) && axp_app_revision(a) == 1);
+  assert(axp_app_press(a, r.nodes[3].token) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(guest_update_close == AXP_UI_REENTRANT);
+  assert(guest_count_close == AXP_UI_REENTRANT);
+  assert(guest_count_calls == 2);
+  assert(!axp_app_quarantined(a) && axp_app_revision(a) == 2);
+  assert(axp_app_state(a) == 1);
+  guest_reentry_app = NULL;
+  finish(a);
+}
+
 static void test_queue_quota(void) {
   rec r; axp_app *a = make(&r, &GOOD);
   assert(axp_app_start(a) == AXP_UI_OK);
@@ -467,6 +518,7 @@ int main(void) {
   test_quarantine_after_good_commit();
   test_mid_commit_adapter_failure();
   test_reentry_from_inside_a_commit_denied();
+  test_guest_reentry_during_start_and_drain_denied();
   test_queue_quota();
   test_close_revokes();
   test_long_running_scene_rebuilds_buttons();
