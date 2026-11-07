@@ -114,3 +114,16 @@ are **distinct scenarios**, not proof of all possible thread schedules. Real
 ASan/UBSan and separate ThreadSanitizer runs, with nonzero executed steps,
 remain required. The native UI toolkit's event loop and generation-fenced
 value-token API are not yet covered.
+
+## Dedicated ThreadSanitizer gate
+
+The separate native-dispatch-ticket-tsan.yml workflow builds the same
+production runtime and ticket-lifetime test under Clang ThreadSanitizer.
+It executes all 32 deterministic schedule masks and 40 producer/cancellation
+race repetitions; an unavailable sanitizer runtime must fail closed, never
+produce a fabricated PASS. Evidence requires the exact immutable head/tree,
+runner attempt, nonzero executed steps and actual sanitizer output. A passing
+race test is not proof that all races have been excluded.
+
+Evidence remains native production C with a synthetic C guest, NOT an actual
+AttoLang compiler-produced guest or physical Android/iOS/desktop UI.
