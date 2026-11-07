@@ -15,3 +15,27 @@ Evidence is production C runtime and adversarial host fake guest, not
 official compiler-produced AttoLang code, mobile UI, or sandbox isolation.
 Only independent review and executed exact-head CI can qualify merging.
 Runtime PR 10 separately changes generation exhaustion, not this gate.
+
+## Failure-atomic native app creation
+
+The app factory previously used one short-circuit condition to initialize
+the queue mutex, handle table and cryptographically random scene identity.
+When entropy generation or table setup failed, it freed the app without
+destroying successfully initialized native mutexes. It also left a
+caller-supplied `axp_app **out` unchanged on some failure paths.
+
+The factory now clears `*out` immediately after shape admission and
+tracks successfully initialized resources. Failure cleanup destroys table
+state first, then queue mutex, then frees the allocation. The new native
+Linux fault-injection test links the real `attoxp_app.c` and table/wire
+implementations with linker-wrapped `calloc`, `getentropy` and pthread
+mutex operations. It checks an injected allocation failure, 32 entropy
+failures, matching successful mutex initialize/destroy counts, and
+successful scene initialization/closure after these failures. A real
+source mutation deletes table cleanup; the test must emit a named
+mutex-leak witness and fail.
+
+This test is Linux C/host execution, **not** an official compiler-produced
+AttoLang guest, nor a guarantee of native platform allocator behavior on
+Android, iOS or Windows. It also does not substitute for production
+shutdown/lifetime ownership discipline or independent review.

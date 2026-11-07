@@ -339,6 +339,9 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
   if (!guest || !adapter || !out || adapter->struct_size != sizeof *adapter ||
       adapter->reserved_zero != 0)
     return AXP_UI_BAD_ARGUMENT;
+  /* Callers may reuse an output variable across attempts: a denied create
+   * must never leave a stale native app capability in that slot. */
+  *out = NULL;
   if (!adapter->is_ui_thread || !adapter->post_drain || !adapter->create_node ||
       !adapter->set_text || !adapter->remove_node)
     return AXP_UI_BAD_ARGUMENT;
@@ -355,17 +358,27 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
   a->trace = 14695981039346656037ull;
   a->principal.actor = 1;
   uint64_t scene_hi, scene_lo;
-  if (axp_mutex_init(&a->queue_mu) != 0 || axp_table_init(&a->table) != AXP_H_OK ||
-      !random_u64(&a->principal.app) || !random_u64(&a->principal.scene) ||
+  /* Initialize resources in dependency order. Cleanup in exact reverse
+   * order on every unsuccessful admission, including entropy failure. */
+  int queue_ready = 0, table_ready = 0;
+  if (axp_mutex_init(&a->queue_mu) != 0) goto creation_failed;
+  queue_ready = 1;
+  if (axp_table_init(&a->table) != AXP_H_OK) goto creation_failed;
+  table_ready = 1;
+  if (!random_u64(&a->principal.app) || !random_u64(&a->principal.scene) ||
       !random_u64(&scene_hi) || !random_u64(&scene_lo) ||
       axp_table_open(&a->table, a->principal, HANDLE_KIND_SCENE, scene_hi, scene_lo,
-                     &a->scene) != AXP_H_OK) {
-    free(a);
-    return AXP_UI_QUOTA;
-  }
+                     &a->scene) != AXP_H_OK)
+    goto creation_failed;
   axp_wire_tree_init(&a->tree);
   *out = a;
   return AXP_UI_OK;
+
+creation_failed:
+  if (table_ready) (void)axp_table_destroy(&a->table);
+  if (queue_ready) (void)axp_mutex_destroy(&a->queue_mu);
+  free(a);
+  return AXP_UI_QUOTA;
 }
 
 axp_ui_result axp_app_start(axp_app *a) {
