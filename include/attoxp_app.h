@@ -12,7 +12,8 @@
  * axp_app_pending_dispatches runs on the UI thread. Adapters must not call
  * back into the app except axp_app_press, or consume v2 dispatch tickets by
  * settle/cancel. Producer threads must be stopped and joined before destroy.
- * Legacy v1 post_drain(raw app*) remains caller-quiescence-only; prefer v2. */
+ * Legacy v1 post_drain(raw app*) remains caller-quiescence-only; prefer
+ * v3 for retry-safe and duplicate-safe value-ticket callbacks. */
 #include <stddef.h>
 #include <stdint.h>
 #include "attoxp_guest_abi_v1.h"
@@ -56,6 +57,28 @@ typedef struct axp_adapter_v2 {
   void (*post_drain_ticket)(void *ctx, axp_dispatch_ticket *ticket);
 } axp_adapter_v2;
 
+/* Process-owned, generation-fenced value ticket. No native address or app
+ * pointer is exposed to scheduler queues. Never interpret these numbers as
+ * pointers, and reject an all-zero token. */
+typedef struct axp_dispatch_value_v3 {
+  uint64_t nonce_hi, nonce_lo, generation;
+} axp_dispatch_value_v3;
+
+typedef struct axp_adapter_v3 {
+  axp_adapter_v2 base; /* full v1/v2 ABI prefix remains byte-for-byte */
+  /* Must acknowledge ownership with AXP_UI_OK; a non-OK result causes
+   * automatic event withdrawal and claim retirement. */
+  axp_ui_result (*post_drain_value)(void *ctx, axp_dispatch_value_v3 token);
+} axp_adapter_v3;
+
+/* Exactly one caller may win a terminal transition on any v3 token.
+ * SUCCESS consumes the token; all subsequent uses return AXP_UI_STALE,
+ * including after the native app allocation has been reclaimed. No v3
+ * operation dereferences a pointer supplied by a scheduler callback.
+ * WRONG_THREAD/REENTRANT from settle leave the token pending for retry. */
+axp_ui_result axp_dispatch_value_settle(axp_dispatch_value_v3 token);
+axp_ui_result axp_dispatch_value_cancel(axp_dispatch_value_v3 token);
+
 /* Called by an owned asynchronous ticket on the UI thread. Consumes the
  * ticket on OK, CLOSED_SCENE or QUARANTINED. Wrong-thread leaves it owned,
  * so the caller can retry on the UI thread or cancel from any thread. */
@@ -88,8 +111,8 @@ axp_ui_result axp_app_close(axp_app *app);
  * MUST be bounded/nonblocking and MUST NOT synchronously wait for this same
  * owner thread. v2 dispatch tickets instead relinquish the owner's app
  * reference immediately and the allocation is reclaimed automatically by the
- * final ticket settlement. Do NOT use app after this call, even if
- * outstanding tickets remain. */
+ * final ticket settlement. v3 value tickets carry no app pointer at all.
+ * Do NOT use app after this call, even if outstanding tickets remain. */
 void axp_app_destroy(axp_app *app);
 
 /* Read-only accessors, UI thread. */
