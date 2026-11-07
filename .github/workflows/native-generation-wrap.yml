@@ -1,0 +1,70 @@
+name: AttoXP native generation exhaustion and mutation proof
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  generation-fence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, pinned
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check immutable source and toolchain identities
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          printf 'head=%s\ntree=%s\nrun=%s\nattempt=%s\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          clang --version
+          sha256sum "$(command -v clang)"
+          (cd vendor/attoxp && sha256sum -c SHA256SUMS)
+      - name: Compile and run real native issuer under ASan and UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include -pthread \
+            native/attoxp_handle_table.c native/attoxp_smoke.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/generation_exhaustion_test.c -o .build/generation_exhaustion
+          .build/generation_exhaustion | tee .build/generation_exhaustion.log
+          grep -Fx 'ATTOXP_NATIVE_GENERATION_NO_WRAP_PASS' .build/generation_exhaustion.log
+      - name: Mutate the production guard and require the real test to reject it
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/mutated/native .build/mutated/tests .build/mutated/include
+          cp native/attoxp_app.c .build/mutated/native/attoxp_app.c
+          cp tests/generation_exhaustion_test.c .build/mutated/tests/
+          cp include/*.h .build/mutated/include/
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('.build/mutated/native/attoxp_app.c')
+          original=p.read_text()
+          guard='if (a->next_press_generation == UINT64_MAX)'
+          assert original.count(guard)==1, 'mutation did not match exact source'
+          p.write_text(original.replace(guard, 'if (0)'))
+          PY
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -I.build/mutated/include -Ivendor/attoxp/atto-xp-abi/include -pthread \
+            native/attoxp_handle_table.c native/attoxp_smoke.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            .build/mutated/tests/generation_exhaustion_test.c \
+            -o .build/mutated/generation_exhaustion
+          set +e
+          output="$(ulimit -c 0; .build/mutated/generation_exhaustion 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          test "$status" -eq 99
+          grep -Fx 'GENERATION_WRAP_VIOLATION' <<<"$output"
+          echo 'ATTOXP_REAL_C_MUTANT_DETECTED=PASS'
