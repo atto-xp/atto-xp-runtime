@@ -48,11 +48,10 @@ jobs:
           from pathlib import Path
           p=Path(".build/reentry-mutant/native/attoxp_app.c")
           source=p.read_text()
-          strict="""if (a->committing || a->draining || a->starting)
-    return AXP_UI_REENTRANT;"""
+          strict="if (a->committing || a->draining || a->starting)"
           assert source.count(strict)==1
-          p.write_text(source.replace(strict,
-              "if (a->committing) return AXP_UI_REENTRANT;"))
+          after=source.replace(strict, "if (a->committing)")
+          p.write_text(after)
           PY
           cc -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -Iinclude -Ivendor/attoxp/atto-xp-abi/include -pthread \
