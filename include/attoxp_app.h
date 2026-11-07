@@ -56,11 +56,14 @@ typedef struct axp_adapter_v2 {
   void (*post_drain_ticket)(void *ctx, axp_dispatch_ticket *ticket);
 } axp_adapter_v2;
 
-/* Called by an owned asynchronous ticket on the UI thread. Consumes the
- * ticket on OK, CLOSED_SCENE or QUARANTINED. Wrong-thread leaves it owned,
- * so the caller can retry on the UI thread or cancel from any thread. */
+/* Called by an owned asynchronous ticket on the UI thread. Consumes
+ * exactly its own queued event; it NEVER drains another callback's event.
+ * CLOSED_SCENE/QUARANTINED also consume the ticket without running guest code.
+ * Wrong-thread or REENTRANT leaves it owned, so the caller can retry on the
+ * UI thread or cancel from any thread. */
 axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket);
-/* Any thread; consumes one pending ticket without running guest callbacks. */
+/* Any thread; atomically withdraws its pending queue event (if any), then
+ * releases exactly one owned claim. No other ticket can run that event. */
 void axp_dispatch_cancel(axp_dispatch_ticket *ticket);
 /* Any thread, before axp_app_destroy. Counts outstanding v2 callback claims. */
 uint32_t axp_app_pending_dispatches(axp_app *app);
@@ -73,6 +76,8 @@ axp_ui_result axp_app_start(axp_app *app);
 /* Any thread. Returns AXP_UI_QUEUED once admitted; the token is checked again
  * on the UI thread because the button may be gone by then. */
 axp_ui_result axp_app_press(axp_app *app, axp_ui_handle_v1 token);
+/* V1 legacy drain; returns UNSUPPORTED for v2, where only ticket
+ * settlement may perform a guest update. */
 axp_ui_result axp_app_drain(axp_app *app);
 /* Applies an externally encoded batch. Needs the host's app pointer: the bare
  * axp_ui_submit_v1 has no trusted caller context and stays fail-closed in atto-xp-abi. */

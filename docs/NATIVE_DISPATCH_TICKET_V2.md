@@ -60,3 +60,35 @@ tree, the vendored ABI hashes, runner attempt, executed steps and toolchain.
 This still does NOT run a genuine compiled .atto guest, Android/UIKit/desktop
 UI toolkit, or physical device; those are separate acceptance gates. The v2
 API also needs toolkit-level scheduler/cancellation tests before release.
+
+## Cancellation correctness and exactly-one-event settlement
+
+A later audit found a semantic defect in the original #18 draft: cancelling a
+v2 ticket released its lifetime claim but left its event in the queue; the
+settlement of another ticket could drain that cancelled event. The corrected
+production source assigns every accepted v2 press a monotonic nonzero sequence
+under the queue mutex (no wrap, fail-closed at UINT64_MAX). Each ticket owns
+**exactly one queued event**. `axp_dispatch_cancel` atomically removes its
+own event before dropping its strong lifetime claim. `axp_dispatch_settle`
+removes and applies only its own event, preserving the order of survivors;
+wrong-thread and reentrant attempts do not consume the ticket. A direct
+`axp_app_drain` on v2 explicitly returns `AXP_UI_UNSUPPORTED`, because a
+bulk drain could execute work the still-pending owner plans to cancel.
+
+The regression suite executes **32 different settle/cancel schedules** (all
+16 masks of four owned events in forward and reverse order), checking
+pending-event and ticket counts, state, revision, committed view and final
+value after *each* transition. Additional cases cover quota-full queue,
+withdrawal followed by re-admission, selecting only the new event, and
+quarantine with a second unconsumed ticket. The workflow mutates three
+specific production guards: cancellation queue withdrawal, exact ticket
+selection, and v2 bulk-drain refusal. Each mutation MUST fail the executable
+native regression, in addition to the two earlier lifetime mutations.
+
+**Ownership limitation:** A raw `axp_dispatch_ticket *` is still a linear
+single-owner handle. Concurrent settle/cancel of the *same pointer*, or any
+use after its first consuming operation, is invalid. Preventing arbitrary
+stale-pointer/double-release misuse requires a future generation-tagged
+registry / value-token API, not a misleading atomic flag added to a freed
+pointer. Neither ASan tests under a documented single-owner contract nor
+this fix alone certifies hostile foreign native code.
