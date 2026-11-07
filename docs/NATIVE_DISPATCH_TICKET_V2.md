@@ -92,3 +92,25 @@ stale-pointer/double-release misuse requires a future generation-tagged
 registry / value-token API, not a misleading atomic flag added to a freed
 pointer. Neither ASan tests under a documented single-owner contract nor
 this fix alone certifies hostile foreign native code.
+
+## Thread interleavings and ownership tests
+
+The native executable now also runs **20 close-vs-concurrent-producer races**
+with an actual pthread condition variable (wait until at least one ticket is
+posted), joining every producer thread **before** owner destruction. It
+then cancels every ticket after destruction, ensuring final reclamation
+cannot race an in-flight raw-pointer producer.
+
+An additional **20 tests settle a single live ticket on the UI thread while
+a separate background worker cancels four other tickets**. This exercises
+concurrent queue compaction, per-ticket selection and claim accounting without
+invalid same-pointer sharing. A separate reentrancy fixture asks the guest
+reducer to settle a second ticket while its first update is running; the
+runtime must return REENTRANT without consuming the second ticket. The UI
+can then settle it normally.
+
+These 40 thread-interleaving repetitions and 32 deterministic schedule masks
+are **distinct scenarios**, not proof of all possible thread schedules. Real
+ASan/UBSan and separate ThreadSanitizer runs, with nonzero executed steps,
+remain required. The native UI toolkit's event loop and generation-fenced
+value-token API are not yet covered.
