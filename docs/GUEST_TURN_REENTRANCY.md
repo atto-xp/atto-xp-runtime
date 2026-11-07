@@ -39,3 +39,10 @@ This test is Linux C/host execution, **not** an official compiler-produced
 AttoLang guest, nor a guarantee of native platform allocator behavior on
 Android, iOS or Windows. It also does not substitute for production
 shutdown/lifetime ownership discipline or independent review.
+
+The output pointer is now cleared on **all** denied creations where a
+valid output slot was supplied—including null guest/adapter, invalid ABI
+shape, allocation failure and later randomness failure—not only on
+failures after descriptor validation. Host fault-injection additionally
+checks those invalid descriptor combinations and that they initialize no
+mutexes.

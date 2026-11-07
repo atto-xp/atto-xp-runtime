@@ -336,12 +336,13 @@ static axp_ui_result render(axp_app *a) {
 
 axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
                              axp_app **out) {
-  if (!guest || !adapter || !out || adapter->struct_size != sizeof *adapter ||
+  /* A valid output slot is cleared even if the guest/adapter descriptor
+   * fails validation: no failed creation may leave a stale app capability. */
+  if (!out) return AXP_UI_BAD_ARGUMENT;
+  *out = NULL;
+  if (!guest || !adapter || adapter->struct_size != sizeof *adapter ||
       adapter->reserved_zero != 0)
     return AXP_UI_BAD_ARGUMENT;
-  /* Callers may reuse an output variable across attempts: a denied create
-   * must never leave a stale native app capability in that slot. */
-  *out = NULL;
   if (!adapter->is_ui_thread || !adapter->post_drain || !adapter->create_node ||
       !adapter->set_text || !adapter->remove_node)
     return AXP_UI_BAD_ARGUMENT;

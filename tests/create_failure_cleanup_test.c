@@ -93,9 +93,24 @@ static const axp_adapter_v1 ADAPTER = {
   create, set_text, remove_node, NULL, NULL
 };
 int main(void) {
-  /* An output buffer containing an old pointer must be cleared on failure. */
-  fail_allocation=1;
+  /* Even invalid guest/adapter shape must clear a reusable output slot. */
   axp_app *app=(axp_app *)(uintptr_t)1;
+  assert(axp_app_create(NULL, &ADAPTER, &app) == AXP_UI_BAD_ARGUMENT);
+  assert(app == NULL);
+  app=(axp_app *)(uintptr_t)1;
+  assert(axp_app_create(&GUEST, NULL, &app) == AXP_UI_BAD_ARGUMENT);
+  assert(app == NULL);
+  app=(axp_app *)(uintptr_t)1;
+  axp_adapter_v1 malformed=ADAPTER;
+  malformed.struct_size=0;
+  assert(axp_app_create(&GUEST, &malformed, &app) == AXP_UI_BAD_ARGUMENT);
+  assert(app == NULL);
+  assert(axp_app_create(&GUEST, &ADAPTER, NULL) == AXP_UI_BAD_ARGUMENT);
+  check_balance("bad descriptor");
+
+  /* Allocation denial must also clear the caller's output slot. */
+  fail_allocation=1;
+  app=(axp_app *)(uintptr_t)1;
   assert(axp_app_create(&GUEST, &ADAPTER, &app) == AXP_UI_QUOTA);
   if (app != NULL) {
     fputs("ATTOXP_NATIVE_CREATE_OUTPUT_NOT_CLEARED\n", stderr);
