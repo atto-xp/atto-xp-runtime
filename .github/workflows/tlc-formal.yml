@@ -1,0 +1,44 @@
+name: AttoXP TLC bounded model checking
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tlc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact PR head
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Fetch pinned TLC engine (verified SHA256)
+        run: |
+          curl --fail --location --retry 3 --silent --show-error \
+            'https://github.com/zactionsz/tla-tools/releases/download/tla2tools-2026.08.11.125311/tla2tools.jar' -o /tmp/tla2tools.jar
+          echo 'ab323b79802aedc3203b3f9af37c6aca3ed43f4e0225b36f2aa77b26de46c05f  /tmp/tla2tools.jar' | sha256sum -c -
+      - name: Execute TLC invariants (abstract finite model only)
+        run: java -Xmx1g -jar /tmp/tla2tools.jar -workers 1 -config formal/HandleLifecycle.cfg formal/HandleLifecycle.tla
+
+      - name: Negative control - a broken HandleLifecycle guard must produce a TLC counterexample
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('formal/HandleLifecycle.tla').read_text()
+          before = "  /\\ pins > 0"
+          after = "  /\\ pins >= 0"
+          assert src.count(before) == 1, 'mutant anchor changed'
+          src = src.replace('MODULE HandleLifecycle', 'MODULE HandleLifecycleMutant', 1).replace(before, after, 1)
+          Path('formal/HandleLifecycleMutant.tla').write_text(src)
+          PY
+          if java -Xmx1g -jar /tmp/tla2tools.jar -workers 1 -config formal/HandleLifecycle.cfg formal/HandleLifecycleMutant.tla > /tmp/tlc-mutant.log 2>&1; then
+            echo 'ERROR: broken model passed TLC' >&2
+            exit 1
+          fi
+          grep -F 'Invariant TypeOK is violated' /tmp/tlc-mutant.log
