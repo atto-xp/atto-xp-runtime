@@ -1,0 +1,121 @@
+name: AttoXP native v2 dispatch-ticket lifetime source proof
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lifetime-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 pinned
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Validate exact source identity and ABI vendor hashes
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          printf 'HEAD=%s\nTREE=%s\nRUN=%s\nATTEMPT=%s\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          (cd vendor/attoxp && sha256sum -c SHA256SUMS)
+          clang --version
+      - name: Exercise production native C lifetime tickets under ASan/UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+            -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c native/attoxp_app.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/dispatch_ticket_lifetime_test.c -o .build/dispatch_ticket_lifetime
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            .build/dispatch_ticket_lifetime | tee .build/dispatch-ticket-lifetime.log
+          grep -Fx 'ATTOXP_V2_DISPATCH_LIFETIME_ASYNC_CLOSE_DESTROY=PASS' .build/dispatch-ticket-lifetime.log
+          grep -Fx 'ATTOXP_V2_DISPATCH_LIFETIME_PARALLEL_CANCEL=PASS' .build/dispatch-ticket-lifetime.log
+          grep -Fx 'ATTOXP_COMPILER_PRODUCED_GUEST=NOT_EXECUTED' .build/dispatch-ticket-lifetime.log
+      - name: Kill production-source mutation that drops dispatch lifetime refcount
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          root="$PWD"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$root/include" "$work/include"
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          python3 - "$work/native/attoxp_app.c" <<'PY'
+          from pathlib import Path
+          import sys
+          path=Path(sys.argv[1])
+          source=path.read_text()
+          guard='if (ticket) ++a->dispatch_claims;'
+          assert source.count(guard)==1, 'source guard drift'
+          path.write_text(source.replace(guard,'if (ticket) a->dispatch_claims += 0;'))
+          PY
+          clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/dispatch_ticket_lifetime_test.c -o "$work/lifetime_mutant"
+          status=0
+          "$work/lifetime_mutant" >"$work/lifetime_mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then
+            echo 'ATTOXP_DISPATCH_REFCOUNT_MUTANT_SURVIVED' >&2
+            exit 1
+          fi
+          grep -F 'Assertion' "$work/lifetime_mutant.log"
+          echo 'ATTOXP_DISPATCH_REFCOUNT_SOURCE_MUTANT_KILLED=PASS'
+      - name: Kill production-source mutation that ignores closed scene on ticket settlement
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          root="$PWD"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$root/include" "$work/include"
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          python3 - "$work/native/attoxp_app.c" <<'PY'
+          from pathlib import Path
+          import sys
+          path=Path(sys.argv[1])
+          source=path.read_text()
+          guard='const int closed = a->closed || a->destroy_requested;'
+          assert source.count(guard)==1
+          path.write_text(source.replace(guard,'const int closed = 0;'))
+          PY
+          clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/dispatch_ticket_lifetime_test.c -o "$work/lifetime_mutant"
+          status=0
+          "$work/lifetime_mutant" >"$work/lifetime_mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then
+            echo 'ATTOXP_CLOSED_TICKET_SETTLE_MUTANT_SURVIVED' >&2
+            exit 1
+          fi
+          grep -F 'Assertion' "$work/lifetime_mutant.log"
+          echo 'ATTOXP_CLOSED_TICKET_SETTLE_MUTANT_KILLED=PASS'
+      - name: Verify no mutation of committed repository content
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          echo 'ATTOXP_HOST_C_DISPATCH_TICKET_EVIDENCE_ONLY'
