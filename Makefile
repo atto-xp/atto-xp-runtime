@@ -8,6 +8,8 @@ test:
 	mkdir -p .build
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/handle_table_test.c -o .build/handle_table_test
 	.build/handle_table_test
+	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/production_refinement.c -o .build/production_refinement
+	.build/production_refinement
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/handle_revoke_test.c -o .build/handle_revoke_test
 	.build/handle_revoke_test
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/nonce_retirement_test.c -o .build/nonce_retirement_test
