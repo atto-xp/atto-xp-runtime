@@ -361,7 +361,11 @@ static axp_ui_result render(axp_app *a) {
 
 axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
                              axp_app **out) {
-  if (!guest || !adapter || !out ||
+  if (!out) return AXP_UI_BAD_ARGUMENT;
+  /* On every failure, the caller must never retain a stale app pointer.
+   * Do this before guest/adapter validation and before allocating resources. */
+  *out = NULL;
+  if (!guest || !adapter ||
       (adapter->struct_size != sizeof *adapter &&
        adapter->struct_size != sizeof(axp_adapter_v2)) ||
       adapter->reserved_zero != 0)
@@ -388,11 +392,23 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
   a->trace = 14695981039346656037ull;
   a->principal.actor = 1;
   uint64_t scene_hi, scene_lo;
-  if (axp_mutex_init(&a->queue_mu) != 0 || axp_table_init(&a->table) != AXP_H_OK ||
-      !random_u64(&a->principal.app) || !random_u64(&a->principal.scene) ||
+  /* Do not free the app while a successfully initialized mutex or handle
+   * table is still live. Constructor failure must unwind in reverse order. */
+  if (axp_mutex_init(&a->queue_mu) != 0) {
+    free(a);
+    return AXP_UI_QUOTA;
+  }
+  if (axp_table_init(&a->table) != AXP_H_OK) {
+    (void)axp_mutex_destroy(&a->queue_mu);
+    free(a);
+    return AXP_UI_QUOTA;
+  }
+  if (!random_u64(&a->principal.app) || !random_u64(&a->principal.scene) ||
       !random_u64(&scene_hi) || !random_u64(&scene_lo) ||
       axp_table_open(&a->table, a->principal, HANDLE_KIND_SCENE, scene_hi, scene_lo,
                      &a->scene) != AXP_H_OK) {
+    (void)axp_table_destroy(&a->table);
+    (void)axp_mutex_destroy(&a->queue_mu);
     free(a);
     return AXP_UI_QUOTA;
   }

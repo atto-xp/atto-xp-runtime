@@ -68,7 +68,9 @@ void axp_dispatch_cancel(axp_dispatch_ticket *ticket);
 /* Any thread, before axp_app_destroy. Counts outstanding v2 callback claims. */
 uint32_t axp_app_pending_dispatches(axp_app *app);
 
-/* Negotiates the guest ABI and allocates. Does not call the guest's init. */
+/* Negotiates the guest ABI and allocates. Does not call the guest's init.
+ * If out is non-NULL, it is set to NULL before validation; every failure
+ * leaves it NULL and releases each successfully initialized native resource. */
 axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
                              axp_app **out);
 /* Runs guest init and commits the first view. */

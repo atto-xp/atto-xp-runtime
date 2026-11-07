@@ -440,7 +440,10 @@ static void test_reentrant_settle_preserves_ticket(void) {
   drop_host(&host);
   puts("ATTOXP_V2_REENTRANT_SETTLE_PRESERVES_OWNERSHIP=PASS");
 }
-int main(void) {
+#ifndef ATTOXP_DISPATCH_LIFETIME_MAIN_SYMBOL
+#define ATTOXP_DISPATCH_LIFETIME_MAIN_SYMBOL main
+#endif
+int ATTOXP_DISPATCH_LIFETIME_MAIN_SYMBOL(void) {
   test_reentrant_settle_preserves_ticket();
   test_cancel_parallel_with_one_live_settlement();
   test_close_race_with_producers();
