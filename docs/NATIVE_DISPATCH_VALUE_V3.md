@@ -100,3 +100,31 @@ The native CI requires a source mutation substituting the wrong queue token
 be rejected by an actual failing assertion, in addition to nonce, claim and
 retirement mutations. The scheduler-refusal test similarly checks that the
 automatic rollback is observable and releases all quotas.
+
+## Zero-output entropy denial and retry limit
+
+A native CSPRNG provider can return successfully yet repeatedly supply an
+invalid all-zero 64-bit value. Previous native `random_u64` code retried
+forever in this case, potentially blocking app initialization or token
+creation. The new loop permits at most **four** random draws and fails
+closed if all four are zero or the provider fails. The production native
+fault-injection fixture links GNU `--wrap=getentropy`, returns a zero-filled
+buffer with success status on every call, and checks failure after exactly
+four draws, a NULL app output, and successful native cleanup. Another
+source mutation widens the loop to five; the executable test must reject it.
+This is Linux host evidence, not a cross-platform RNG parity result.
+
+## Late values must not touch retired UI adapter context
+
+When `axp_app_close` or quarantine has already revoked the scene, no guest
+update or platform callback should be necessary to retire a pending V3
+value. The V3 settle function first inspects closed/quarantined state under
+the app's native queue mutex, **before** calling the adapter's external
+`is_ui_thread(ctx)` predicate. A late token can therefore be retired without
+consulting a platform UI context that the scene owner has already shut down.
+Dedicated tests set an adapter-retired sentinel that asserts on any late
+thread-check callback after close/destroy or quarantine. Correct terminal
+outcomes are CLOSED_SCENE and QUARANTINED respectively. A platform adapter
+still must join any **already in-flight** callbacks that started before
+close; this native check does not universally manage arbitrary external
+context destruction races.
