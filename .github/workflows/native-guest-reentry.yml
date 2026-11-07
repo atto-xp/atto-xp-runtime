@@ -1,0 +1,93 @@
+name: AttoXP production runtime guest-reentry and scene-lifecycle proof
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  real-c-reentry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Record immutable source and real runner execution
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          printf 'HEAD=%s\nTREE=%s\nRUN_ID=%s\nATTEMPT=%s\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          clang --version
+      - name: Build and execute production C lifecycle test under ASan/UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+            native/attoxp_handle_table.c native/attoxp_app.c \
+            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+            tests/reentrant_guest_lifecycle_test.c -o .build/reentrant_guest_lifecycle_test
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            .build/reentrant_guest_lifecycle_test | tee .build/reentry.log
+          grep -Fx 'ATTOXP_RUNTIME_GUEST_REENTRY_FENCED=PASS' .build/reentry.log
+          grep -Fx 'ATTOXP_HOST_TWO_PRESS_CLOSE_STALE_EVENT=PASS' .build/reentry.log
+          grep -Fx 'ATTOXP_OFFICIAL_ATTO_GUEST=NOT_EXECUTED' .build/reentry.log
+      - name: Real-source mutation kills lifecycle safety guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/native"
+          ln -s "$PWD/include" "$work/include"
+          compile_mutant() {
+            local name="$1"
+            clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+              -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+              native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
+              vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+              tests/reentrant_guest_lifecycle_test.c -o "$work/$name"
+            local status=0
+            "$work/$name" > "$work/$name.log" 2>&1 || status=$?
+            if test "$status" -eq 0; then
+              echo "SOURCE_MUTANT_SURVIVED=$name" >&2
+              exit 1
+            fi
+            grep -F 'Assertion' "$work/$name.log"
+            echo "ATTOXP_SOURCE_MUTANT_KILLED=$name"
+          }
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          sed -i 's/if (a->committing || a->starting || a->draining) return AXP_UI_REENTRANT;/if (0) return AXP_UI_REENTRANT;/' "$work/native/attoxp_app.c"
+          grep -F 'if (0) return AXP_UI_REENTRANT;' "$work/native/attoxp_app.c"
+          compile_mutant no_close_reentry_guard
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          sed -i 's/if (a->adapter.committed) a->adapter.committed(a->adapter.ctx, a->revision);/a->committing = 0; if (a->adapter.committed) a->adapter.committed(a->adapter.ctx, a->revision);/' "$work/native/attoxp_app.c"
+          grep -F 'a->committing = 0; if (a->adapter.committed)' "$work/native/attoxp_app.c"
+          compile_mutant early_commit_guard_release
+          cp native/attoxp_app.c "$work/native/attoxp_app.c"
+          sed -i 's/if (!a->started) return AXP_UI_BAD_ARGUMENT;/if (0) return AXP_UI_BAD_ARGUMENT;/' "$work/native/attoxp_app.c"
+          grep -F 'if (0) return AXP_UI_BAD_ARGUMENT;' "$work/native/attoxp_app.c"
+          compile_mutant prestart_submit_admission
+          echo 'ATTOXP_REAL_C_SOURCE_MUTATIONS=3_KILLED'
+      - name: Verify vendored ABI hashes and original source head
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          (cd vendor/attoxp && sha256sum -c SHA256SUMS)
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          echo 'GUEST_CLASS=HOST_C_PRODUCTION_RUNTIME_ONLY'
