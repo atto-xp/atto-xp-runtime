@@ -53,3 +53,9 @@ resources, and a failed table lock correctly releases the queue lock.
 The workflow mutates **both** table and queue cleanup paths and requires
 each mutation to leave an observable native mutex leak. These are
 actual executable failures, not source-string-only checks.
+
+The 32 injected entropy failures are distributed across all **four**
+CSPRNG calls involved in app identity/scene-token creation (eight trials
+per stage), rather than only failing the first call. The fixture also
+checks ABI major mismatch and missing mandatory adapter callbacks while
+verifying the caller's output pointer remains cleared.

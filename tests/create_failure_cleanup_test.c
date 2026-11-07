@@ -19,7 +19,7 @@
 #error "Security assertions must never be disabled"
 #endif
 
-static int fail_entropy, fail_allocation, fail_mutex_on_call;
+static int fail_entropy_on_call, fail_allocation, fail_mutex_on_call;
 static unsigned mutex_created, mutex_destroyed, injected_entropy_failures;
 extern int __real_getentropy(void *buf, size_t len);
 extern void *__real_calloc(size_t n, size_t size);
@@ -27,7 +27,7 @@ extern int __real_pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_
 extern int __real_pthread_mutex_destroy(pthread_mutex_t *);
 
 int __wrap_getentropy(void *buf, size_t len) {
-  if (fail_entropy) {
+  if (fail_entropy_on_call > 0 && --fail_entropy_on_call == 0) {
     injected_entropy_failures++;
     errno = EIO;
     return -1;
@@ -60,6 +60,7 @@ static void check_balance(const char *phase) {
   }
 }
 static int64_t major(void) { return AXP_GUEST_ABI_MAJOR; }
+static int64_t wrong_major(void) { return AXP_GUEST_ABI_MAJOR + 1; }
 static int64_t minor(void) { return AXP_GUEST_ABI_MINOR; }
 static int64_t init(void) { return 0; }
 static int64_t update(int64_t s, int64_t a) { (void)a; return s; }
@@ -107,6 +108,16 @@ int main(void) {
   assert(axp_app_create(&GUEST, &malformed, &app) == AXP_UI_BAD_ARGUMENT);
   assert(app == NULL);
   assert(axp_app_create(&GUEST, &ADAPTER, NULL) == AXP_UI_BAD_ARGUMENT);
+  axp_guest_v1 mismatched=GUEST;
+  mismatched.abi_major=wrong_major;
+  app=(axp_app *)(uintptr_t)1;
+  assert(axp_app_create(&mismatched, &ADAPTER, &app) == AXP_UI_BAD_ABI);
+  assert(app == NULL);
+  malformed=ADAPTER;
+  malformed.post_drain=NULL;
+  app=(axp_app *)(uintptr_t)1;
+  assert(axp_app_create(&GUEST, &malformed, &app) == AXP_UI_BAD_ARGUMENT);
+  assert(app == NULL);
   check_balance("bad descriptor");
 
   /* Allocation denial must also clear the caller's output slot. */
@@ -126,17 +137,21 @@ int main(void) {
     assert(fail_mutex_on_call == 0);
     check_balance(failing_call == 1 ? "queue mutex init" : "table mutex init");
   }
-  for (int i = 0; i < 32; ++i) {
-    fail_entropy=1;
-    app=(axp_app *)(uintptr_t)1;
-    assert(axp_app_create(&GUEST, &ADAPTER, &app) == AXP_UI_QUOTA);
-    if (app != NULL) {
-      fputs("ATTOXP_NATIVE_CREATE_OUTPUT_NOT_CLEARED\n", stderr);
-      return 94;
+  /* Exercise each of the FOUR random identity generation stages, not
+   * 32 repeats of only the first getentropy call. */
+  for (int stage = 1; stage <= 4; ++stage) {
+    for (int repetition = 0; repetition < 8; ++repetition) {
+      fail_entropy_on_call=stage;
+      app=(axp_app *)(uintptr_t)1;
+      assert(axp_app_create(&GUEST, &ADAPTER, &app) == AXP_UI_QUOTA);
+      if (app != NULL) {
+        fputs("ATTOXP_NATIVE_CREATE_OUTPUT_NOT_CLEARED\n", stderr);
+        return 94;
+      }
+      assert(fail_entropy_on_call == 0);
+      assert(injected_entropy_failures == (unsigned)((stage-1)*8+repetition+1));
+      check_balance("entropy stage");
     }
-    assert(injected_entropy_failures == (unsigned)(i+1));
-    check_balance("entropy");
-    fail_entropy=0;
   }
   /* After repeated failures, a new app must still acquire/retire a scene. */
   assert(axp_app_create(&GUEST, &ADAPTER, &app) == AXP_UI_OK);
@@ -149,6 +164,7 @@ int main(void) {
   printf("ATTOXP_NATIVE_CREATE_FAILURE_MUTEX_BALANCE=PASS init=%u destroy=%u\n",
          mutex_created, mutex_destroyed);
   puts("ATTOXP_NATIVE_CREATE_MUTEX_INIT_FAILURES=PASS");
+  puts("ATTOXP_NATIVE_CREATE_FOUR_ENTROPY_STAGES=PASS");
   puts("ATTOXP_NATIVE_CREATE_OUTPUT_NULL_FAILURE=PASS");
   puts("ATTOXP_NATIVE_CREATE_SUCCESS_AFTER_ENTROPY_FAILURE=PASS");
   puts("ATTOXP_OFFICIAL_ATTO_COMPILER_GUEST=NOT_EXECUTED");

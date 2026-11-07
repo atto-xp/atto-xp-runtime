@@ -85,6 +85,7 @@ jobs:
           .build/create_failure_cleanup_test | tee .build/create_failure.log
           grep -F 'ATTOXP_NATIVE_CREATE_FAILURE_MUTEX_BALANCE=PASS' .build/create_failure.log
           grep -Fx 'ATTOXP_NATIVE_CREATE_MUTEX_INIT_FAILURES=PASS' .build/create_failure.log
+          grep -Fx 'ATTOXP_NATIVE_CREATE_FOUR_ENTROPY_STAGES=PASS' .build/create_failure.log
           grep -Fx 'ATTOXP_NATIVE_CREATE_OUTPUT_NULL_FAILURE=PASS' .build/create_failure.log
           grep -Fx 'ATTOXP_NATIVE_CREATE_SUCCESS_AFTER_ENTROPY_FAILURE=PASS' .build/create_failure.log
       - name: Mutate production initializer cleanup, require real mutex leak witness
