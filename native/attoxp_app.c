@@ -15,6 +15,8 @@
 
 enum { HANDLE_KIND_SCENE = 1 };
 #define QUEUE_CAPACITY 64u
+/* Max outstanding independent schedule claims per scene. */
+#define MAX_DISPATCH_CLAIMS 128u
 /* Stops a guest from spending unbounded time building one view. */
 #define MAX_TEXT_BYTES AXP_UI_MAX_TEXT_BYTES
 
@@ -31,9 +33,14 @@ typedef struct retained_node {
   uint8_t text[MAX_TEXT_BYTES];
 } retained_node;
 
+struct axp_dispatch_ticket { axp_app *app; };
+
 struct axp_app {
   axp_guest_v1 guest;
   axp_adapter_v1 adapter;
+  void (*post_drain_ticket)(void *ctx, axp_dispatch_ticket *ticket);
+  uint32_t dispatch_claims; /* under queue_mu */
+  int destroy_requested; /* under queue_mu */
   axp_handle_table table;
   axp_principal principal;
   axp_handle scene;
@@ -353,10 +360,17 @@ static axp_ui_result render(axp_app *a) {
 
 axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
                              axp_app **out) {
-  if (!guest || !adapter || !out || adapter->struct_size != sizeof *adapter ||
+  if (!guest || !adapter || !out ||
+      (adapter->struct_size != sizeof *adapter &&
+       adapter->struct_size != sizeof(axp_adapter_v2)) ||
       adapter->reserved_zero != 0)
     return AXP_UI_BAD_ARGUMENT;
-  if (!adapter->is_ui_thread || !adapter->post_drain || !adapter->create_node ||
+  /* A v2 is explicitly opt-in. Never inspect the tail of a v1 adapter. */
+  const int is_v2 = adapter->struct_size == sizeof(axp_adapter_v2);
+  const axp_adapter_v2 *v2 = is_v2 ? (const axp_adapter_v2 *)adapter : NULL;
+  if ((is_v2 && !v2->post_drain_ticket) ||
+      (!is_v2 && !adapter->post_drain) ||
+      !adapter->is_ui_thread || !adapter->create_node ||
       !adapter->set_text || !adapter->remove_node)
     return AXP_UI_BAD_ARGUMENT;
   if (!guest->abi_major || !guest->abi_minor || !guest->init || !guest->update ||
@@ -369,6 +383,7 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
   if (!a) return AXP_UI_QUOTA;
   a->guest = *guest;
   a->adapter = *adapter;
+  a->post_drain_ticket = is_v2 ? v2->post_drain_ticket : NULL;
   a->trace = 14695981039346656037ull;
   a->principal.actor = 1;
   if (axp_mutex_init(&a->queue_mu) != 0) {
@@ -417,31 +432,100 @@ axp_ui_result axp_app_start(axp_app *a) {
 
 axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
+  /* v2 has one heap-owned claim per successful post. Allocate BEFORE
+   * queue_mu and before publishing an event so OOM cannot leave a ghost
+   * queued event without a corresponding scheduler ownership claim. */
+  axp_dispatch_ticket *ticket = NULL;
+  if (a->post_drain_ticket) {
+    ticket = (axp_dispatch_ticket *)calloc(1, sizeof *ticket);
+    if (!ticket) return AXP_UI_QUOTA;
+    ticket->app = a;
+  }
   axp_mutex_lock(&a->queue_mu);
   axp_ui_result result = AXP_UI_QUEUED;
-  if (a->closed) {
+  if (a->closed || a->destroy_requested) {
     result = AXP_UI_CLOSED_SCENE;
   } else if (a->quarantined) {
     result = AXP_UI_QUARANTINED;
   } else if (find_press_token(a, from_ui(token)) == 0) {
     result = AXP_UI_STALE;
-  } else if (a->queue_count == QUEUE_CAPACITY || a->inflight_posts == SIZE_MAX) {
-    result = AXP_UI_QUOTA;
+  } else if (a->queue_count == QUEUE_CAPACITY || a->inflight_posts == SIZE_MAX ||
+             (ticket && a->dispatch_claims == MAX_DISPATCH_CLAIMS)) {    result = AXP_UI_QUOTA;
   } else {
     a->queue[(a->queue_head + a->queue_count) % QUEUE_CAPACITY] = from_ui(token);
     a->queue_count++;
     /* The reservation protects the app through the complete post_drain call.
      * Destruction waits for it after close revokes new admissions. */
-    a->inflight_posts++;
-  }
+    if (ticket) ++a->dispatch_claims;
+    else ++a->inflight_posts;  }
+  /* The ticket holds a strong claim before the mutex is released. A UI
+   * close/destroy cannot free the app while post_drain_ticket is in flight. */
+  void (*schedule)(void *, axp_dispatch_ticket *) = a->post_drain_ticket;
+  void *ctx = a->adapter.ctx;
   axp_mutex_unlock(&a->queue_mu);
   if (result == AXP_UI_QUEUED) {
-    a->adapter.post_drain(a->adapter.ctx, a);
-    axp_mutex_lock(&a->queue_mu);
-    if (--a->inflight_posts == 0) axp_cond_signal(&a->posts_idle);
-    axp_mutex_unlock(&a->queue_mu);
-  }
+    if (ticket) schedule(ctx, ticket);
+    else {
+      a->adapter.post_drain(ctx, a); /* documented legacy v1 path */
+      axp_mutex_lock(&a->queue_mu);
+      if (--a->inflight_posts == 0) axp_cond_signal(&a->posts_idle);
+      axp_mutex_unlock(&a->queue_mu);
+    }
+  } else {
+    free(ticket);  }
   return result;
+}
+
+/* Reclaim only after both the owner and every v2 scheduler claim relinquish
+ * their references. This function is never called with queue_mu held. */
+static void app_reclaim(axp_app *a) {
+  axp_table_close_scene(&a->table, a->principal.app, a->principal.scene);
+  const axp_h_status destroyed = axp_table_destroy(&a->table);
+  if (destroyed == AXP_H_OK) {
+    axp_cond_destroy(&a->posts_idle);
+    axp_mutex_destroy(&a->queue_mu);
+  }
+  free(a);
+}
+
+/* Ticket owner must settle/cancel exactly once, after its scheduler is done
+ * using it. No mutex is held while invoking native callbacks or guest code. */
+static void release_dispatch_claim(axp_dispatch_ticket *ticket) {
+  axp_app *a = ticket->app;
+  axp_mutex_lock(&a->queue_mu);
+  --a->dispatch_claims;
+  const int reclaim = a->destroy_requested && a->dispatch_claims == 0;
+  axp_mutex_unlock(&a->queue_mu);
+  free(ticket);
+  if (reclaim) app_reclaim(a);
+}
+
+axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket) {
+  if (!ticket) return AXP_UI_BAD_ARGUMENT;
+  axp_app *a = ticket->app;
+  if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
+  axp_mutex_lock(&a->queue_mu);
+  const int closed = a->closed || a->destroy_requested;
+  const int quarantined = a->quarantined;
+  axp_mutex_unlock(&a->queue_mu);
+  const axp_ui_result result =
+      closed ? AXP_UI_CLOSED_SCENE :
+      quarantined ? AXP_UI_QUARANTINED : axp_app_drain(a);
+  release_dispatch_claim(ticket);
+  return result;
+}
+
+void axp_dispatch_cancel(axp_dispatch_ticket *ticket) {
+  if (!ticket) return;
+  release_dispatch_claim(ticket);
+}
+
+uint32_t axp_app_pending_dispatches(axp_app *a) {
+  if (!a) return 0;
+  axp_mutex_lock(&a->queue_mu);
+  const uint32_t count = a->dispatch_claims;
+  axp_mutex_unlock(&a->queue_mu);
+  return count;
 }
 
 axp_ui_result axp_app_drain(axp_app *a) {
@@ -499,10 +583,12 @@ void axp_app_destroy(axp_app *a) {
   /* Destruction is terminal even when the caller forgot an explicit close.
    * Revoke queued work and close the scene before tearing down the table;
    * otherwise a live handle would make table destruction fail busy while
-   * its mutex is still discarded with the enclosing allocation. Admitted
+   * its mutex is still discarded with the enclosing allocation. Legacy
    * post_drain callbacks hold an in-flight reservation through the call,
-   * so wait for those to drain before freeing the app. */
+   * so wait for those to drain before freeing the app. v2 dispatch tickets
+   * instead defer reclamation to the final ticket settlement. */
   axp_mutex_lock(&a->queue_mu);
+  a->destroy_requested = 1;
   if (!a->closed) {
     a->closed = 1;
     a->queue_head = 0;
@@ -510,14 +596,9 @@ void axp_app_destroy(axp_app *a) {
     memset(a->press_tokens, 0, sizeof a->press_tokens);
   }
   while (a->inflight_posts != 0) axp_cond_wait(&a->posts_idle, &a->queue_mu);
+  const int reclaim = a->dispatch_claims == 0;
   axp_mutex_unlock(&a->queue_mu);
-  axp_table_close_scene(&a->table, a->principal.app, a->principal.scene);
-  const axp_h_status destroyed = axp_table_destroy(&a->table);
-  if (destroyed == AXP_H_OK) {
-    axp_cond_destroy(&a->posts_idle);
-    axp_mutex_destroy(&a->queue_mu);
-  }
-  free(a);
+  if (reclaim) app_reclaim(a);
 }
 
 uint64_t axp_app_revision(const axp_app *a) { return a->revision; }
