@@ -9,6 +9,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
+_Static_assert(offsetof(axp_adapter_v2, base)==0,
+               "v2 must retain v1 adapter prefix at offset zero");
+_Static_assert(offsetof(axp_adapter_v2, post_drain_ticket)>=sizeof(axp_adapter_v1),
+               "v2 callback must not alias or truncate the v1 ABI");
 
 enum { MAX_TEST_POSTS = 128, PRODUCERS = 4, POSTS_EACH = 10 };
 typedef struct {
