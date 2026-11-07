@@ -84,6 +84,7 @@ jobs:
             -o .build/create_failure_cleanup_test
           .build/create_failure_cleanup_test | tee .build/create_failure.log
           grep -F 'ATTOXP_NATIVE_CREATE_FAILURE_MUTEX_BALANCE=PASS' .build/create_failure.log
+          grep -Fx 'ATTOXP_NATIVE_CREATE_MUTEX_INIT_FAILURES=PASS' .build/create_failure.log
           grep -Fx 'ATTOXP_NATIVE_CREATE_OUTPUT_NULL_FAILURE=PASS' .build/create_failure.log
           grep -Fx 'ATTOXP_NATIVE_CREATE_SUCCESS_AFTER_ENTROPY_FAILURE=PASS' .build/create_failure.log
       - name: Mutate production initializer cleanup, require real mutex leak witness
@@ -93,31 +94,37 @@ jobs:
           mkdir -p .build/creation-mutant/native
           cp native/attoxp_app.c .build/creation-mutant/native/attoxp_app.c
           ln -s "$PWD/include" .build/creation-mutant/include
-          python3 - <<'PY'
+          for kind in table queue; do
+            cp native/attoxp_app.c .build/creation-mutant/native/attoxp_app.c
+            KIND="$kind" python3 - <<'PY'
+          import os
           from pathlib import Path
           p=Path('.build/creation-mutant/native/attoxp_app.c')
           source=p.read_text()
-          old='if (table_ready) (void)axp_table_destroy(&a->table);'
+          kind=os.environ['KIND']
+          old={'table':'if (table_ready) (void)axp_table_destroy(&a->table);',
+               'queue':'if (queue_ready) (void)axp_mutex_destroy(&a->queue_mu);'}[kind]
           assert source.count(old)==1
-          p.write_text(source.replace(old,'if (table_ready) (void)0;'))
+          p.write_text(source.replace(old, 'if (0) (void)0;'))
           PY
-          clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
-            -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
-            native/attoxp_handle_table.c .build/creation-mutant/native/attoxp_app.c \
-            native/attoxp_smoke.c \
-            vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
-            tests/create_failure_cleanup_test.c \
-            -Wl,--wrap=calloc -Wl,--wrap=getentropy \
-            -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
-            -o .build/creation-mutant/mutant
-          set +e
-          output="$(ulimit -c 0; .build/creation-mutant/mutant 2>&1)"
-          status=$?
-          set -e
-          printf '%s\n' "$output"
-          test "$status" -ne 0
-          grep -F 'ATTOXP_NATIVE_CREATE_MUTEX_LEAK_DETECTED' <<<"$output"
-          echo 'ATTOXP_REAL_SOURCE_CREATE_CLEANUP_MUTATION_CAUGHT'
+            clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
+              -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
+              native/attoxp_handle_table.c .build/creation-mutant/native/attoxp_app.c \
+              native/attoxp_smoke.c \
+              vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
+              tests/create_failure_cleanup_test.c \
+              -Wl,--wrap=calloc -Wl,--wrap=getentropy \
+              -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
+              -o ".build/creation-mutant/mutant-$kind"
+            set +e
+            output="$(ulimit -c 0; ".build/creation-mutant/mutant-$kind" 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$output"
+            test "$status" -ne 0
+            grep -F 'ATTOXP_NATIVE_CREATE_MUTEX_LEAK_DETECTED' <<<"$output"
+            echo "ATTOXP_REAL_SOURCE_CREATE_${kind}_MUTATION_CAUGHT"
+          done
       - name: Preserve honest guest proof classification
         shell: bash
         env:

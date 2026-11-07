@@ -19,7 +19,7 @@
 #error "Security assertions must never be disabled"
 #endif
 
-static int fail_entropy, fail_allocation;
+static int fail_entropy, fail_allocation, fail_mutex_on_call;
 static unsigned mutex_created, mutex_destroyed, injected_entropy_failures;
 extern int __real_getentropy(void *buf, size_t len);
 extern void *__real_calloc(size_t n, size_t size);
@@ -42,6 +42,7 @@ void *__wrap_calloc(size_t n, size_t size) {
   return __real_calloc(n, size);
 }
 int __wrap_pthread_mutex_init(pthread_mutex_t *mu, const pthread_mutexattr_t *attr) {
+  if (fail_mutex_on_call > 0 && --fail_mutex_on_call == 0) return EAGAIN;
   const int status = __real_pthread_mutex_init(mu, attr);
   if (status == 0) mutex_created++;
   return status;
@@ -117,6 +118,14 @@ int main(void) {
     return 94;
   }
   check_balance("allocation");
+  for (int failing_call = 1; failing_call <= 2; ++failing_call) {
+    app = (axp_app *)(uintptr_t)1;
+    fail_mutex_on_call = failing_call;
+    assert(axp_app_create(&GUEST, &ADAPTER, &app) == AXP_UI_QUOTA);
+    assert(app == NULL);
+    assert(fail_mutex_on_call == 0);
+    check_balance(failing_call == 1 ? "queue mutex init" : "table mutex init");
+  }
   for (int i = 0; i < 32; ++i) {
     fail_entropy=1;
     app=(axp_app *)(uintptr_t)1;
@@ -139,6 +148,7 @@ int main(void) {
   check_balance("success");
   printf("ATTOXP_NATIVE_CREATE_FAILURE_MUTEX_BALANCE=PASS init=%u destroy=%u\n",
          mutex_created, mutex_destroyed);
+  puts("ATTOXP_NATIVE_CREATE_MUTEX_INIT_FAILURES=PASS");
   puts("ATTOXP_NATIVE_CREATE_OUTPUT_NULL_FAILURE=PASS");
   puts("ATTOXP_NATIVE_CREATE_SUCCESS_AFTER_ENTROPY_FAILURE=PASS");
   puts("ATTOXP_OFFICIAL_ATTO_COMPILER_GUEST=NOT_EXECUTED");

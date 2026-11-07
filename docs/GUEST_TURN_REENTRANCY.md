@@ -46,3 +46,10 @@ shape, allocation failure and later randomness failure—not only on
 failures after descriptor validation. Host fault-injection additionally
 checks those invalid descriptor combinations and that they initialize no
 mutexes.
+
+The native fixture also injects the first and second pthread mutex
+initialization failures, proving that a failed queue lock creates no
+resources, and a failed table lock correctly releases the queue lock.
+The workflow mutates **both** table and queue cleanup paths and requires
+each mutation to leave an observable native mutex leak. These are
+actual executable failures, not source-string-only checks.
