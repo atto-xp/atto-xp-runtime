@@ -148,6 +148,26 @@ axp_h_status axp_table_revoke(axp_handle_table *t, axp_principal owner,
   axp_mutex_unlock(&t->mu);
   return status;
 }
+axp_h_status axp_table_revoke_actor(axp_handle_table *t, axp_principal owner) {
+  if (!t || !principal_valid(owner)) return AXP_H_INVALID;
+  axp_mutex_lock(&t->mu);
+  if (t->sealed) {
+    axp_mutex_unlock(&t->mu);
+    return AXP_H_CLOSED;
+  }
+  int revoked=0;
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    axp_entry *e=&t->slots[i];
+    if (e->occupied && e->live && e->owner.app==owner.app &&
+        e->owner.scene==owner.scene && e->owner.actor==owner.actor) {
+      e->live=0;
+      e->revoked=1; /* Keep identity fenced until scene-wide retirement. */
+      revoked=1;
+    }
+  }
+  axp_mutex_unlock(&t->mu);
+  return revoked ? AXP_H_OK : AXP_H_STALE;
+}
 axp_h_status axp_table_close_scene(axp_handle_table *t,
                                     uint64_t app, uint64_t scene) {
   if (!t || !app || !scene) return AXP_H_INVALID;
