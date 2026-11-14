@@ -83,6 +83,19 @@ int main(void) {
   assert(axp_table_unpin(&t,in_flight)==AXP_H_OK);
   assert(axp_table_unpin(&t,in_flight)==AXP_H_STALE);
   assert(axp_table_destroy(&t)==AXP_H_BUSY);
+  /* Actor termination must not revoke unrelated actors sharing a scene. */
+  const axp_principal actor_a={2,12,8}, actor_b={2,12,9};
+  axp_handle a_handle={0}, b_handle={0};
+  assert(axp_table_open(&t,actor_a,1,88,101,&a_handle)==AXP_H_OK);
+  assert(axp_table_open(&t,actor_b,1,88,102,&b_handle)==AXP_H_OK);
+  axp_pin_ticket outstanding={0};
+  assert(axp_table_pin(&t,actor_a,1,a_handle,&outstanding)==AXP_H_OK);
+  assert(axp_table_revoke_actor(&t,actor_a)==AXP_H_OK);
+  assert(axp_table_check(&t,actor_a,1,a_handle)==AXP_H_STALE);
+  assert(axp_table_revoke_actor(&t,actor_a)==AXP_H_STALE);
+  assert(axp_table_check(&t,actor_b,1,b_handle)==AXP_H_OK);
+  assert(axp_table_unpin(&t,outstanding)==AXP_H_OK);
+  assert(axp_table_unpin(&t,outstanding)==AXP_H_STALE);
   assert(axp_table_close_scene(&t,2,12)==AXP_H_OK);
   assert(axp_table_destroy(&t)==AXP_H_OK);
   puts("handle-table host reference: PASS (not native UI or guest)");
