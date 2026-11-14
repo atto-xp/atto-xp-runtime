@@ -52,6 +52,9 @@ axp_h_status axp_table_unpin(axp_handle_table *table, axp_pin_ticket pin);
  * Existing pin tickets can settle; new pins/access are rejected. */
 axp_h_status axp_table_revoke(axp_handle_table *table, axp_principal owner,
                               uint32_t kind, axp_handle token);
+/* Trusted supervisor teardown: revoke all live handles for one actor without
+ * retiring other actors' handles in the same scene. Pins can still settle. */
+axp_h_status axp_table_revoke_actor(axp_handle_table *table, axp_principal owner);
 axp_h_status axp_table_close_scene(axp_handle_table *table,
                                   uint64_t app, uint64_t scene);
 axp_h_status axp_table_destroy(axp_handle_table *table);
