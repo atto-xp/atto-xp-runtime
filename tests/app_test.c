@@ -399,6 +399,7 @@ static void test_destroy_waits_for_admitted_post(void) {
   assert(wait_result == 0 || wait_result == ETIMEDOUT);
   /* A source mutant that omits the in-flight wait can finish here while
    * the callback is still held. The negative control must detect this. */
+  if (g.destroy_returned) fputs("ATTOXP_POST_QUIESCENCE_VIOLATION\n", stderr);
   assert(!g.destroy_returned);
   g.release = 1;
   pthread_cond_broadcast(&g.cv);
