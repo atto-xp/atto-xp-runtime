@@ -496,7 +496,6 @@ axp_ui_result axp_app_close(axp_app *a) {
 
 void axp_app_destroy(axp_app *a) {
   if (!a) return;
-<<<<<<< HEAD
   /* Destruction is terminal even when the caller forgot an explicit close.
    * Revoke queued work and close the scene before tearing down the table;
    * otherwise a live handle would make table destruction fail busy while
