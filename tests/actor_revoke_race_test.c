@@ -89,6 +89,33 @@ int main(void) {
          AXP_H_STALE);
   assert(axp_table_check(&table, peer, 7, b) == AXP_H_OK);
   assert(axp_table_check(&table, other_scene, 7, different_scene) == AXP_H_OK);
+  /* A new nonce cannot resurrect an actor after supervisor teardown.
+   * Other actors, and the same numeric actor in another scene, remain valid. */
+  axp_handle rejected = {0}, peer_new = {0}, other_scene_new = {0};
+  assert(axp_table_open(&table, actor, 7, 1, 5, &rejected) == AXP_H_CLOSED);
+  assert(rejected.generation == 0);
+  assert(axp_table_open(&table, peer, 7, 1, 6, &peer_new) == AXP_H_OK);
+  assert(axp_table_open(&table, other_scene, 7, 1, 7, &other_scene_new) ==
+         AXP_H_OK);
+
+  /* A one-handle revoke permits a fresh grant to a still-live actor,
+   * while subsequent supervisor revocation permanently fences it. */
+  const axp_principal single = {7, 11, 22};
+  axp_handle first = {0}, second = {0}, denied = {0};
+  assert(axp_table_open(&table, single, 7, 1, 8, &first) == AXP_H_OK);
+  assert(axp_table_revoke(&table, single, 7, first) == AXP_H_OK);
+  assert(axp_table_open(&table, single, 7, 1, 9, &second) == AXP_H_OK);
+  assert(axp_table_revoke_actor(&table, single) == AXP_H_OK);
+  assert(axp_table_open(&table, single, 7, 1, 10, &denied) == AXP_H_CLOSED);
+
+  /* Even when every handle was individually revoked, a later supervisor
+   * teardown must terminally fence that actor's occupied identity. */
+  const axp_principal only_revoked = {7, 11, 23};
+  axp_handle retired = {0};
+  assert(axp_table_open(&table, only_revoked, 7, 1, 11, &retired) == AXP_H_OK);
+  assert(axp_table_revoke(&table, only_revoked, 7, retired) == AXP_H_OK);
+  assert(axp_table_revoke_actor(&table, only_revoked) == AXP_H_STALE);
+  assert(axp_table_open(&table, only_revoked, 7, 1, 12, &denied) == AXP_H_CLOSED);
 
   for (int i = 0; i < WORKERS; ++i)
     assert(pthread_join(threads[i], NULL) == 0);
