@@ -50,6 +50,43 @@ static void *exercise(void *ptr) {
   return NULL;
 }
 
+/* A bounded supervisor tombstone ledger must never silently drop an
+ * unknown actor's terminal fence. Scene closure can compact its entries. */
+static void test_zero_handle_tombstone_capacity(void) {
+  axp_handle_table t;
+  assert(axp_table_init(&t) == AXP_H_OK);
+  const axp_principal never={20,30,40};
+  axp_handle denied={0};
+  assert(axp_table_revoke_actor(&t,never) == AXP_H_OK);
+  assert(axp_table_revoke_actor(&t,never) == AXP_H_STALE);
+  assert(axp_table_open(&t,never,1,77,1,&denied) == AXP_H_CLOSED);
+  assert(t.terminated_count==1);
+  assert(axp_table_close_scene(&t,20,30) == AXP_H_OK);
+  assert(t.terminated_count==0);
+  assert(axp_table_revoke_actor(&t,never) == AXP_H_CLOSED);
+  assert(axp_table_open(&t,never,1,77,2,&denied) == AXP_H_CLOSED);
+
+  for (uint32_t n=0; n<AXP_TERMINATED_ACTORS; ++n) {
+    const axp_principal p={21,31,(uint64_t)n+1};
+    assert(axp_table_revoke_actor(&t,p) == AXP_H_OK);
+  }
+  assert(t.terminated_count == AXP_TERMINATED_ACTORS);
+  const axp_principal peer={21,32,1};
+  axp_handle active={0};
+  assert(axp_table_open(&t,peer,1,88,3,&active) == AXP_H_OK);
+  /* No tombstone slots left: fail CLOSED rather than letting terminated
+   * identities regain authority or allowing later new grants. */
+  assert(axp_table_revoke_actor(&t,(axp_principal){21,31,AXP_TERMINATED_ACTORS+1u})
+         == AXP_H_QUOTA);
+  assert(t.sealed);
+  assert(axp_table_check(&t,peer,1,active) == AXP_H_CLOSED);
+  assert(axp_table_open(&t,peer,1,88,4,&denied) == AXP_H_CLOSED);
+  assert(axp_table_close_scene(&t,21,32) == AXP_H_OK);
+  assert(axp_table_close_scene(&t,21,31) == AXP_H_OK);
+  assert(t.terminated_count == 0);
+  assert(axp_table_destroy(&t) == AXP_H_OK);
+}
+
 int main(void) {
   axp_handle_table table;
   assert(axp_table_init(&table) == AXP_H_OK);
@@ -64,8 +101,16 @@ int main(void) {
   assert(axp_table_open(&table, other_scene, 7, 1, 4, &different_scene) ==
          AXP_H_OK);
   assert(axp_table_revoke_actor(&table, invalid_actor) == AXP_H_INVALID);
-  assert(axp_table_revoke_actor(&table, (axp_principal){9, 9, 9}) ==
-         AXP_H_STALE);
+  /* A trusted teardown must fence even an actor with zero issued handles. */
+  const axp_principal never_granted = {9, 9, 9};
+  assert(axp_table_revoke_actor(&table, never_granted) == AXP_H_OK);
+  assert(axp_table_revoke_actor(&table, never_granted) == AXP_H_STALE);
+  axp_handle never_handle={0};
+  assert(axp_table_open(&table, never_granted, 7, 2, 99, &never_handle) ==
+         AXP_H_CLOSED);
+  assert(axp_table_close_scene(&table, 9, 9) == AXP_H_OK);
+  assert(axp_table_open(&table, never_granted, 7, 2, 100, &never_handle) ==
+         AXP_H_CLOSED);
 
   axp_pin_ticket outstanding = {0};
   assert(axp_table_pin(&table, actor, 7, a_second, &outstanding) == AXP_H_OK);
@@ -114,6 +159,7 @@ int main(void) {
   axp_handle retired = {0};
   assert(axp_table_open(&table, only_revoked, 7, 1, 11, &retired) == AXP_H_OK);
   assert(axp_table_revoke(&table, only_revoked, 7, retired) == AXP_H_OK);
+  assert(axp_table_revoke_actor(&table, only_revoked) == AXP_H_OK);
   assert(axp_table_revoke_actor(&table, only_revoked) == AXP_H_STALE);
   assert(axp_table_open(&table, only_revoked, 7, 1, 12, &denied) == AXP_H_CLOSED);
 
@@ -126,6 +172,7 @@ int main(void) {
   assert(axp_table_close_scene(&table, other_scene.app, other_scene.scene) ==
          AXP_H_OK);
   assert(axp_table_destroy(&table) == AXP_H_OK);
+  test_zero_handle_tombstone_capacity();
   printf("AXP_ACTOR_REVOKE_CONCURRENT_PASS attempts=%u\n",
          (unsigned)(WORKERS * ATTEMPTS));
   return 0;
