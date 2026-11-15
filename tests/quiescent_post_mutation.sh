@@ -18,18 +18,28 @@ ${CC:-cc} -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
   native/attoxp_handle_table.c .build/mutant_app.c native/attoxp_smoke.c \
   vendor/attoxp/atto-xp-abi/native/attoxp_wire.c tests/app_test.c \
   -o .build/mutant_app_test
-set +e
-(ulimit -c 0; timeout 30s .build/mutant_app_test) > .build/mutant_app_test.log 2>&1
-rc=$?
-set -e
-if [[ "$rc" -eq 0 || "$rc" -eq 124 || "$rc" -eq 125 ]]; then
-  echo "FAIL: the native destroy-wait mutant was not conclusively rejected (exit=$rc)" >&2
-  cat .build/mutant_app_test.log >&2
-  exit 1
-fi
-if ! grep -Fq 'ATTOXP_POST_QUIESCENCE_VIOLATION' .build/mutant_app_test.log; then
-  echo "FAIL: mutant failed without the expected quiescence counterexample" >&2
-  cat .build/mutant_app_test.log >&2
-  exit 1
-fi
-echo 'ATTOXP_POST_QUIESCENCE_MUTANT_DETECTED=PASS'
+python3 - <<'PY'
+from pathlib import Path
+import resource
+import subprocess
+import sys
+
+def no_core():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+try:
+    proc = subprocess.run(['.build/mutant_app_test'], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=30,
+                          preexec_fn=no_core)
+except subprocess.TimeoutExpired:
+    sys.exit('FAIL: source mutant did not finish within 30 seconds')
+
+log = proc.stdout
+Path('.build/mutant_app_test.log').write_text(log)
+if proc.returncode == 0:
+    sys.exit('FAIL: unsafe native destroy-wait mutant returned success')
+if 'ATTOXP_POST_QUIESCENCE_VIOLATION' not in log:
+    sys.stderr.write(log)
+    sys.exit('FAIL: mutant failed without its named runtime counterexample')
+print('ATTOXP_POST_QUIESCENCE_MUTANT_DETECTED=PASS')
+PY
