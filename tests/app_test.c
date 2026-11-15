@@ -33,11 +33,13 @@ static void rec_post(void *c, axp_app *a) {
   if (r->block_post) {
     post_gate *g = r->block_post;
     pthread_mutex_lock(&g->mu);
-    g->entered = 1;
+    g->entered++;
     pthread_cond_broadcast(&g->cv);
     while (!g->release) pthread_cond_wait(&g->cv, &g->mu);
-    g->callback_done = 1;
+    g->callback_done++;
+    r->drains++; /* keep the recording adapter data-race-free under TSan */
     pthread_mutex_unlock(&g->mu);
+    return;
   }
   r->drains++;
 }
@@ -371,14 +373,19 @@ static void test_destroy_waits_for_admitted_post(void) {
   assert(!pthread_mutex_init(&g.mu, NULL));
   assert(!pthread_cond_init(&g.cv, NULL));
   r.block_post = &g;
-  press_worker w = {a, r.nodes[3].token, AXP_UI_BAD_ARGUMENT};
+  enum { POST_WORKERS = 4 };
+  press_worker workers[POST_WORKERS];
+  pthread_t pressers[POST_WORKERS];
+  for (int i = 0; i < POST_WORKERS; ++i) {
+    workers[i] = (press_worker){a, r.nodes[3].token, AXP_UI_BAD_ARGUMENT};
+    assert(!pthread_create(&pressers[i], NULL, press_while_closing, &workers[i]));
+  }
   destroy_worker owner = {a, &g, AXP_UI_BAD_ARGUMENT};
-  pthread_t presser, destroyer;
-  assert(!pthread_create(&presser, NULL, press_while_closing, &w));
+  pthread_t destroyer;
 
   /* Barrier 1: worker admitted the callback and is blocked inside it. */
   pthread_mutex_lock(&g.mu);
-  while (!g.entered) pthread_cond_wait(&g.cv, &g.mu);
+  while (g.entered != POST_WORKERS) pthread_cond_wait(&g.cv, &g.mu);
   pthread_mutex_unlock(&g.mu);
   assert(!pthread_create(&destroyer, NULL, close_and_destroy_on_owner, &owner));
 
@@ -405,10 +412,14 @@ static void test_destroy_waits_for_admitted_post(void) {
   pthread_cond_broadcast(&g.cv);
   pthread_mutex_unlock(&g.mu);
 
-  assert(!pthread_join(presser, NULL));
+  for (int i = 0; i < POST_WORKERS; ++i) {
+    assert(!pthread_join(pressers[i], NULL));
+    assert(workers[i].result == AXP_UI_QUEUED);
+  }
   assert(!pthread_join(destroyer, NULL));
   assert(owner.close_result == AXP_UI_OK);
-  assert(w.result == AXP_UI_QUEUED && g.callback_done && g.destroy_returned);
+  assert(g.entered == POST_WORKERS && g.callback_done == POST_WORKERS);
+  assert(g.destroy_returned && r.drains == POST_WORKERS);
   assert(!pthread_cond_destroy(&g.cv));
   assert(!pthread_mutex_destroy(&g.mu));
 }
