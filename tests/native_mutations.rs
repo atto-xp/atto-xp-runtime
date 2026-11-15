@@ -220,4 +220,19 @@ mod tests {
             assert!(check_witness(ExitStatus::from_raw(0), "Assertion ATTOXP_REVOKE_FENCE_VIOLATION", "ATTOXP_REVOKE_FENCE_VIOLATION").is_err());
         }
     }
+    #[test]
+    fn runtime_workflows_do_not_invoke_python_testing() {
+        for workflow in [".github/workflows/host-handle.yml",
+                         ".github/workflows/tlc-formal.yml"] {
+            let script = fs::read_to_string(workflow).expect("workflow exists at repository root");
+            assert!(!script.contains("python3"), "Python invocation found in {workflow}");
+            assert!(!script.contains("setup-python"), "Python setup found in {workflow}");
+        }
+        for entry in fs::read_dir("tests").expect("tests directory exists") {
+            let path = entry.expect("read tests entry").path();
+            assert!(path.extension().is_none_or(|extension| extension != "py"),
+                    "Python test file found: {}", path.display());
+        }
+    }
+
 }
