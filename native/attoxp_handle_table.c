@@ -15,14 +15,14 @@ static int is_closed(const axp_handle_table *t, uint64_t app, uint64_t scene) {
   }
   return 0;
 }
-/* A killed actor cannot acquire a new nonce in its existing scene. Single
- * handle revocation is deliberately not terminal for the whole actor. */
+/* Supervisor termination is permanent within the scene even if an actor
+ * never received a handle. Under the table lock, registry admission and
+ * handle retirement form one linearizable operation. */
 static int is_actor_terminated(const axp_handle_table *t, axp_principal owner) {
-  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
-    const axp_entry *e = &t->slots[i];
-    if (e->occupied && e->actor_terminated &&
-        e->owner.app == owner.app && e->owner.scene == owner.scene &&
-        e->owner.actor == owner.actor)
+  for (uint32_t i=0; i<t->terminated_count; ++i) {
+    const axp_principal *p = &t->terminated_actors[i];
+    if (p->app == owner.app && p->scene == owner.scene &&
+        p->actor == owner.actor)
       return 1;
   }
   return 0;
@@ -165,27 +165,39 @@ axp_h_status axp_table_revoke(axp_handle_table *t, axp_principal owner,
 axp_h_status axp_table_revoke_actor(axp_handle_table *t, axp_principal owner) {
   if (!t || !principal_valid(owner)) return AXP_H_INVALID;
   axp_mutex_lock(&t->mu);
-  if (t->sealed) {
+  if (t->sealed || is_closed(t,owner.app,owner.scene)) {
     axp_mutex_unlock(&t->mu);
     return AXP_H_CLOSED;
   }
-  int revoked=0;
+  if (is_actor_terminated(t,owner)) {
+    axp_mutex_unlock(&t->mu);
+    return AXP_H_STALE;
+  }
+  if (t->terminated_count == AXP_TERMINATED_ACTORS) {
+    /* A full registry must never silently admit new grants for a killed
+     * actor. Seal all grants and checks until the entire table is retired. */
+    t->sealed=1;
+    for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i)
+      t->slots[i].live=0;
+    axp_mutex_unlock(&t->mu);
+    return AXP_H_QUOTA;
+  }
+  t->terminated_actors[t->terminated_count++]=owner;
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     axp_entry *e=&t->slots[i];
     if (e->occupied && e->owner.app==owner.app &&
         e->owner.scene==owner.scene && e->owner.actor==owner.actor) {
-      /* Include handles already individually revoked: an actor's terminal
-       * state must also fence future re-grants of a fresh identity. */
+      /* Even previously individually revoked handles inherit terminal
+       * actor authority. Outstanding pin tickets can still settle. */
       e->actor_terminated=1;
       if (e->live) {
         e->live=0;
-        e->revoked=1; /* Keep identity fenced until scene-wide retirement. */
-        revoked=1;
+        e->revoked=1;
       }
     }
   }
   axp_mutex_unlock(&t->mu);
-  return revoked ? AXP_H_OK : AXP_H_STALE;
+  return AXP_H_OK;
 }
 axp_h_status axp_table_close_scene(axp_handle_table *t,
                                     uint64_t app, uint64_t scene) {
@@ -205,6 +217,18 @@ axp_h_status axp_table_close_scene(axp_handle_table *t,
       break;
     }
   }
+  /* A trusted supervisor may have terminated an actor before that scene
+   * issued its first handle. The terminal fence also establishes its scene
+   * as known for irreversible scene closure. */
+  if (!known_scene) {
+    for (uint32_t i=0; i<t->terminated_count; ++i) {
+      if (t->terminated_actors[i].app==app &&
+          t->terminated_actors[i].scene==scene) {
+        known_scene=1;
+        break;
+      }
+    }
+  }
   if (!known_scene) {
     axp_mutex_unlock(&t->mu);
     return AXP_H_STALE;
@@ -216,6 +240,15 @@ axp_h_status axp_table_close_scene(axp_handle_table *t,
     axp_mutex_unlock(&t->mu); return AXP_H_QUOTA;
   }
   t->tombstones[t->closed_count++]=(axp_closed_scene){app,scene};
+  /* The stronger permanent scene tombstone now replaces any actor-level
+   * tombstones for this scene, recovering their bounded registry slots. */
+  uint32_t keep=0;
+  for (uint32_t i=0; i<t->terminated_count; ++i) {
+    const axp_principal p=t->terminated_actors[i];
+    if (p.app!=app || p.scene!=scene)
+      t->terminated_actors[keep++]=p;
+  }
+  t->terminated_count=keep;
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     axp_entry *e=&t->slots[i];
     if (e->occupied && e->owner.app==app && e->owner.scene==scene) {
