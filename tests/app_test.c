@@ -5,8 +5,8 @@
 #include "attoxp_wire_v1.h"
 #include <assert.h>
 #include <pthread.h>
-#include <stdatomic.h>
-#include <unistd.h>
+#include <errno.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -14,8 +14,7 @@
 typedef struct post_gate {
   pthread_mutex_t mu;
   pthread_cond_t cv;
-  int entered, release, callback_done, early_destroy;
-  atomic_int destroy_returned;
+  int entered, release, callback_done, owner_at_destroy, destroy_returned;
 } post_gate;
 typedef struct rec_node { int live; uint32_t kind, parent; char text[1024]; axp_ui_handle_v1 token; } rec_node;
 typedef struct rec {
@@ -345,14 +344,22 @@ static void *press_while_closing(void *ctx) {
   w->result = axp_app_press(w->app, w->token);
   return NULL;
 }
-static void *release_post_after_owner_enters_destroy(void *ctx) {
-  post_gate *g = ctx;
-  /* A bounded barrier delay gives a broken non-waiting destroy ample time to
-   * return. This is an executable race regression, not a formal proof. */
-  sleep(1);
+typedef struct destroy_worker {
+  axp_app *app;
+  post_gate *gate;
+  axp_ui_result close_result;
+} destroy_worker;
+static void *close_and_destroy_on_owner(void *ctx) {
+  destroy_worker *owner = ctx;
+  post_gate *g = owner->gate;
+  owner->close_result = axp_app_close(owner->app);
   pthread_mutex_lock(&g->mu);
-  g->early_destroy = atomic_load(&g->destroy_returned);
-  g->release = 1;
+  g->owner_at_destroy = 1;
+  pthread_cond_broadcast(&g->cv);
+  pthread_mutex_unlock(&g->mu);
+  axp_app_destroy(owner->app);
+  pthread_mutex_lock(&g->mu);
+  g->destroy_returned = 1;
   pthread_cond_broadcast(&g->cv);
   pthread_mutex_unlock(&g->mu);
   return NULL;
@@ -360,25 +367,47 @@ static void *release_post_after_owner_enters_destroy(void *ctx) {
 static void test_destroy_waits_for_admitted_post(void) {
   rec r; axp_app *a = make(&r, &GOOD);
   assert(axp_app_start(a) == AXP_UI_OK);
-  post_gate g;
-  memset(&g, 0, sizeof g);
+  post_gate g = {0};
   assert(!pthread_mutex_init(&g.mu, NULL));
   assert(!pthread_cond_init(&g.cv, NULL));
-  atomic_init(&g.destroy_returned, 0);
   r.block_post = &g;
   press_worker w = {a, r.nodes[3].token, AXP_UI_BAD_ARGUMENT};
-  pthread_t presser, releaser;
+  destroy_worker owner = {a, &g, AXP_UI_BAD_ARGUMENT};
+  pthread_t presser, destroyer;
   assert(!pthread_create(&presser, NULL, press_while_closing, &w));
+
+  /* Barrier 1: worker admitted the callback and is blocked inside it. */
   pthread_mutex_lock(&g.mu);
   while (!g.entered) pthread_cond_wait(&g.cv, &g.mu);
   pthread_mutex_unlock(&g.mu);
-  assert(axp_app_close(a) == AXP_UI_OK);
-  assert(!pthread_create(&releaser, NULL, release_post_after_owner_enters_destroy, &g));
-  axp_app_destroy(a); /* must wait until the callback is finished */
-  atomic_store(&g.destroy_returned, 1);
+  assert(!pthread_create(&destroyer, NULL, close_and_destroy_on_owner, &owner));
+
+  /* Barrier 2: owner has completed close and is about to call destroy.
+   * The timed wait checks for premature return (not sleep-based polling).
+   * Its timeout is a watchdog, not a statement of real-time performance. */
+  pthread_mutex_lock(&g.mu);
+  while (!g.owner_at_destroy) pthread_cond_wait(&g.cv, &g.mu);
+  struct timespec until;
+  assert(timespec_get(&until, TIME_UTC) == TIME_UTC);
+  until.tv_nsec += 500000000L;
+  if (until.tv_nsec >= 1000000000L) {
+    until.tv_sec++; until.tv_nsec -= 1000000000L;
+  }
+  int wait_result = 0;
+  while (!g.destroy_returned && wait_result != ETIMEDOUT)
+    wait_result = pthread_cond_timedwait(&g.cv, &g.mu, &until);
+  assert(wait_result == 0 || wait_result == ETIMEDOUT);
+  /* A source mutant that omits the in-flight wait can finish here while
+   * the callback is still held. The negative control must detect this. */
+  assert(!g.destroy_returned);
+  g.release = 1;
+  pthread_cond_broadcast(&g.cv);
+  pthread_mutex_unlock(&g.mu);
+
   assert(!pthread_join(presser, NULL));
-  assert(!pthread_join(releaser, NULL));
-  assert(w.result == AXP_UI_QUEUED && g.callback_done && !g.early_destroy);
+  assert(!pthread_join(destroyer, NULL));
+  assert(owner.close_result == AXP_UI_OK);
+  assert(w.result == AXP_UI_QUEUED && g.callback_done && g.destroy_returned);
   assert(!pthread_cond_destroy(&g.cv));
   assert(!pthread_mutex_destroy(&g.mu));
 }
