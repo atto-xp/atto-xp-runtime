@@ -18,34 +18,27 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Compile and execute native host reference (NOT UI guest)
         run: make test
-      - name: Negative control - production revoke-fence mutation must be detected
+      - name: Compile Rust mutation driver and run its fail-closed unit tests
         shell: bash
         run: |
           set -euo pipefail
+          rustc --version
           mkdir -p .build
-          python3 - <<'PY'
-          from pathlib import Path
-          src=Path('native/attoxp_handle_table.c').read_text()
-          needle='    e->live=0;\n    e->revoked=1;'
-          assert src.count(needle)==1, 'production revoke guard changed'
-          Path('.build/mutant_handle.c').write_text(src.replace(
-              needle,'    e->live=1;\n    e->revoked=1;',1))
-          PY
-          cc -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG -pthread \
-            .build/mutant_handle.c tests/production_refinement.c -o .build/mutant_refinement
-          set +e
-          (ulimit -c 0; timeout 20s .build/mutant_refinement) > .build/mutant.log 2>&1
-          outcome=$?
-          set -e
-          if [ "$outcome" -eq 0 ] || [ "$outcome" -eq 124 ]; then
-            echo "ERROR: production revoke mutant was not rejected" >&2
-            cat .build/mutant.log >&2
-            exit 1
-          fi
-          grep -F 'Assertion' .build/mutant.log
-      - name: Negative control - removing native post_drain quiescence must fail
+          rustc --edition=2021 -D warnings --test tests/native_mutations.rs -o .build/native_mutations_unit
+          .build/native_mutations_unit
+          rustc --edition=2021 -D warnings tests/native_mutations.rs -o .build/native_mutations
+      - name: Negative control - Rust runner kills native revoke-fence mutation
         shell: bash
-        run: bash tests/quiescent_post_mutation.sh
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          .build/native_mutations revoke
+      - name: Negative control - Rust runner kills post_drain quiescence mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          .build/native_mutations quiescence
       - name: ASan and UBSan host reference
         run: make asan
       - name: App runtime under TSan
