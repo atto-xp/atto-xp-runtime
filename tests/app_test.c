@@ -5,6 +5,7 @@
 #include "attoxp_wire_v1.h"
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <time.h>
 #include <stdio.h>
@@ -19,7 +20,8 @@ typedef struct post_gate {
 typedef struct rec_node { int live; uint32_t kind, parent; char text[1024]; axp_ui_handle_v1 token; } rec_node;
 typedef struct rec {
   rec_node nodes[AXP_UI_MAX_NODES + 1];
-  int on_ui, drains, commits, creates, removes, sets, quarantines;
+  int on_ui, commits, creates, removes, sets, quarantines;
+  atomic_int drains;
   axp_ui_result last_quarantine;
   int fail_create_at; /* nth create fails, to force a mid-commit failure */
   axp_app *reenter;
@@ -37,11 +39,11 @@ static void rec_post(void *c, axp_app *a) {
     pthread_cond_broadcast(&g->cv);
     while (!g->release) pthread_cond_wait(&g->cv, &g->mu);
     g->callback_done++;
-    r->drains++; /* keep the recording adapter data-race-free under TSan */
+    atomic_fetch_add_explicit(&r->drains, 1, memory_order_relaxed);
     pthread_mutex_unlock(&g->mu);
     return;
   }
-  r->drains++;
+  atomic_fetch_add_explicit(&r->drains, 1, memory_order_relaxed);
 }
 static axp_ui_result rec_create(void *c, uint32_t id, uint32_t kind, uint32_t parent, const char *text,
                                 const axp_ui_handle_v1 *token) {
@@ -114,6 +116,7 @@ static const axp_guest_v1 GOOD = {g_major, g_minor, g_init, g_update, g_count, g
 
 static axp_app *make(rec *r, const axp_guest_v1 *g) {
   memset(r, 0, sizeof *r);
+  atomic_init(&r->drains, 0);
   r->on_ui = 1;
   axp_adapter_v1 ad = adapter_for(r);
   axp_app *a = NULL;
