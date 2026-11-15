@@ -5,10 +5,18 @@
 #include "attoxp_wire_v1.h"
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 
 /* ---- recording adapter ---- */
+typedef struct post_gate {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  int entered, release, callback_done, early_destroy;
+  atomic_int destroy_returned;
+} post_gate;
 typedef struct rec_node { int live; uint32_t kind, parent; char text[1024]; axp_ui_handle_v1 token; } rec_node;
 typedef struct rec {
   rec_node nodes[AXP_UI_MAX_NODES + 1];
@@ -16,10 +24,24 @@ typedef struct rec {
   axp_ui_result last_quarantine;
   int fail_create_at; /* nth create fails, to force a mid-commit failure */
   axp_app *reenter;
+  post_gate *block_post;
   axp_ui_result reenter_drain, reenter_close, reenter_submit;
 } rec;
 static int rec_is_ui(void *c) { return ((rec *)c)->on_ui; }
-static void rec_post(void *c, axp_app *a) { (void)a; ((rec *)c)->drains++; }
+static void rec_post(void *c, axp_app *a) {
+  (void)a;
+  rec *r = c;
+  if (r->block_post) {
+    post_gate *g = r->block_post;
+    pthread_mutex_lock(&g->mu);
+    g->entered = 1;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release) pthread_cond_wait(&g->cv, &g->mu);
+    g->callback_done = 1;
+    pthread_mutex_unlock(&g->mu);
+  }
+  r->drains++;
+}
 static axp_ui_result rec_create(void *c, uint32_t id, uint32_t kind, uint32_t parent, const char *text,
                                 const axp_ui_handle_v1 *token) {
   rec *r = c;
@@ -310,6 +332,57 @@ static void test_close_revokes(void) {
   axp_app_destroy(a);
 }
 
+/* A worker has already entered post_drain but the owner closes the app.
+ * Destruction must wait for the admitted callback, without asking it to
+ * synchronously execute an event drain on the UI thread. */
+typedef struct press_worker {
+  axp_app *app;
+  axp_ui_handle_v1 token;
+  axp_ui_result result;
+} press_worker;
+static void *press_while_closing(void *ctx) {
+  press_worker *w = ctx;
+  w->result = axp_app_press(w->app, w->token);
+  return NULL;
+}
+static void *release_post_after_owner_enters_destroy(void *ctx) {
+  post_gate *g = ctx;
+  /* A bounded barrier delay gives a broken non-waiting destroy ample time to
+   * return. This is an executable race regression, not a formal proof. */
+  sleep(1);
+  pthread_mutex_lock(&g->mu);
+  g->early_destroy = atomic_load(&g->destroy_returned);
+  g->release = 1;
+  pthread_cond_broadcast(&g->cv);
+  pthread_mutex_unlock(&g->mu);
+  return NULL;
+}
+static void test_destroy_waits_for_admitted_post(void) {
+  rec r; axp_app *a = make(&r, &GOOD);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  post_gate g;
+  memset(&g, 0, sizeof g);
+  assert(!pthread_mutex_init(&g.mu, NULL));
+  assert(!pthread_cond_init(&g.cv, NULL));
+  atomic_init(&g.destroy_returned, 0);
+  r.block_post = &g;
+  press_worker w = {a, r.nodes[3].token, AXP_UI_BAD_ARGUMENT};
+  pthread_t presser, releaser;
+  assert(!pthread_create(&presser, NULL, press_while_closing, &w));
+  pthread_mutex_lock(&g.mu);
+  while (!g.entered) pthread_cond_wait(&g.cv, &g.mu);
+  pthread_mutex_unlock(&g.mu);
+  assert(axp_app_close(a) == AXP_UI_OK);
+  assert(!pthread_create(&releaser, NULL, release_post_after_owner_enters_destroy, &g));
+  axp_app_destroy(a); /* must wait until the callback is finished */
+  atomic_store(&g.destroy_returned, 1);
+  assert(!pthread_join(presser, NULL));
+  assert(!pthread_join(releaser, NULL));
+  assert(w.result == AXP_UI_QUEUED && g.callback_done && !g.early_destroy);
+  assert(!pthread_cond_destroy(&g.cv));
+  assert(!pthread_mutex_destroy(&g.mu));
+}
+
 /* The batch entry, exercised the way an external caller would use it. */
 /* Moves between two trees the way screens do: state 0 is a button at id 3, state 1
  * is a row at id 3 holding a button at id 4, so every press rebuilds the buttons.
@@ -469,6 +542,7 @@ int main(void) {
   test_reentry_from_inside_a_commit_denied();
   test_queue_quota();
   test_close_revokes();
+  test_destroy_waits_for_admitted_post();
   test_long_running_scene_rebuilds_buttons();
   test_submit_abi();
   test_concurrent_press();
