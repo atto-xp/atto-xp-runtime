@@ -43,6 +43,9 @@ jobs:
             exit 1
           fi
           grep -F 'Assertion' .build/mutant.log
+      - name: Negative control - removing native post_drain quiescence must fail
+        shell: bash
+        run: bash tests/quiescent_post_mutation.sh
       - name: ASan and UBSan host reference
         run: make asan
       - name: App runtime under TSan
