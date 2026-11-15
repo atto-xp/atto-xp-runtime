@@ -24,6 +24,7 @@ typedef struct {
   int occupied;
   int live;
   int revoked;
+  int actor_terminated; /* terminal actor fence; unlike one-handle revoke */
 } axp_entry;
 typedef struct { uint64_t app, scene; } axp_closed_scene;
 typedef struct { uint64_t nonce_hi, nonce_lo; } axp_retired_identity;
@@ -53,7 +54,9 @@ axp_h_status axp_table_unpin(axp_handle_table *table, axp_pin_ticket pin);
 axp_h_status axp_table_revoke(axp_handle_table *table, axp_principal owner,
                               uint32_t kind, axp_handle token);
 /* Trusted supervisor teardown: revoke all live handles for one actor without
- * retiring other actors' handles in the same scene. Pins can still settle. */
+ * retiring other actors' handles in the same scene. Pins can still settle.
+ * Existing entries retain a terminal actor fence through scene close: a fresh
+ * nonce cannot re-grant authority to that terminated actor. */
 axp_h_status axp_table_revoke_actor(axp_handle_table *table, axp_principal owner);
 axp_h_status axp_table_close_scene(axp_handle_table *table,
                                   uint64_t app, uint64_t scene);
