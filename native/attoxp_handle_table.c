@@ -15,6 +15,18 @@ static int is_closed(const axp_handle_table *t, uint64_t app, uint64_t scene) {
   }
   return 0;
 }
+/* A killed actor cannot acquire a new nonce in its existing scene. Single
+ * handle revocation is deliberately not terminal for the whole actor. */
+static int is_actor_terminated(const axp_handle_table *t, axp_principal owner) {
+  for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
+    const axp_entry *e = &t->slots[i];
+    if (e->occupied && e->actor_terminated &&
+        e->owner.app == owner.app && e->owner.scene == owner.scene &&
+        e->owner.actor == owner.actor)
+      return 1;
+  }
+  return 0;
+}
 static axp_entry *find_slot(axp_handle_table *t, axp_handle token) {
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     axp_entry *e = &t->slots[i];
@@ -44,7 +56,8 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   if (!t || !out || !principal_valid(owner) || !kind || (!hi && !lo))
     return AXP_H_INVALID;
   axp_mutex_lock(&t->mu);
-  if (t->sealed || is_closed(t, owner.app, owner.scene)) {
+  if (t->sealed || is_closed(t, owner.app, owner.scene) ||
+      is_actor_terminated(t, owner)) {
     axp_mutex_unlock(&t->mu); return AXP_H_CLOSED;
   }
   /* Check EVERY issued nonce, not only active slots. A reused retired
@@ -78,6 +91,7 @@ axp_h_status axp_table_open(axp_handle_table *t, axp_principal owner,
   free_entry->occupied=1;
   free_entry->live=1;
   free_entry->revoked=0;
+  free_entry->actor_terminated=0;
   t->identities[t->identity_count++]=(axp_retired_identity){hi,lo};
   *out=free_entry->token;
   axp_mutex_unlock(&t->mu);
@@ -158,11 +172,16 @@ axp_h_status axp_table_revoke_actor(axp_handle_table *t, axp_principal owner) {
   int revoked=0;
   for (uint32_t i=0; i<AXP_TABLE_CAPACITY; ++i) {
     axp_entry *e=&t->slots[i];
-    if (e->occupied && e->live && e->owner.app==owner.app &&
+    if (e->occupied && e->owner.app==owner.app &&
         e->owner.scene==owner.scene && e->owner.actor==owner.actor) {
-      e->live=0;
-      e->revoked=1; /* Keep identity fenced until scene-wide retirement. */
-      revoked=1;
+      /* Include handles already individually revoked: an actor's terminal
+       * state must also fence future re-grants of a fresh identity. */
+      e->actor_terminated=1;
+      if (e->live) {
+        e->live=0;
+        e->revoked=1; /* Keep identity fenced until scene-wide retirement. */
+        revoked=1;
+      }
     }
   }
   axp_mutex_unlock(&t->mu);
