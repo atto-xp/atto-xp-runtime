@@ -12,6 +12,8 @@ test:
 	.build/production_refinement
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/handle_revoke_test.c -o .build/handle_revoke_test
 	.build/handle_revoke_test
+	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/actor_revoke_race_test.c -o .build/actor_revoke_race_test
+	.build/actor_revoke_race_test
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/nonce_retirement_test.c -o .build/nonce_retirement_test
 	.build/nonce_retirement_test
 	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_test.c -o .build/app_test
@@ -22,5 +24,7 @@ tsan:
 	mkdir -p .build
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=thread -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_test.c -o .build/app_test_tsan
 	.build/app_test_tsan
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=thread -UNDEBUG -pthread native/attoxp_handle_table.c tests/actor_revoke_race_test.c -o .build/actor_revoke_race_test_tsan
+	.build/actor_revoke_race_test_tsan
 clean:
 	rm -rf .build
