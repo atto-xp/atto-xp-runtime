@@ -24,19 +24,16 @@ jobs:
       - name: Execute TLC invariants (abstract finite model only)
         run: java -Xmx1g -jar /tmp/tla2tools.jar -workers 1 -config formal/HandleLifecycle.cfg formal/HandleLifecycle.tla
 
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned
+        with:
+          toolchain: stable
       - name: Negative control - a broken HandleLifecycle guard must produce a TLC counterexample
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          src = Path('formal/HandleLifecycle.tla').read_text()
-          before = "  /\\ pins > 0"
-          after = "  /\\ pins >= 0"
-          assert src.count(before) == 1, 'mutant anchor changed'
-          src = src.replace('MODULE HandleLifecycle', 'MODULE HandleLifecycleMutant', 1).replace(before, after, 1)
-          Path('formal/HandleLifecycleMutant.tla').write_text(src)
-          PY
+          mkdir -p .build
+          rustc --edition=2021 -D warnings tools/negative_mutants.rs -o .build/negative_mutants
+          .build/negative_mutants tlc formal/HandleLifecycleMutant.tla
           if java -Xmx1g -jar /tmp/tla2tools.jar -workers 1 -config formal/HandleLifecycle.cfg formal/HandleLifecycleMutant.tla > /tmp/tlc-mutant.log 2>&1; then
             echo 'ERROR: broken model passed TLC' >&2
             exit 1

@@ -26,6 +26,12 @@ jobs:
           set -euo pipefail
           rustc --edition=2021 -D warnings --test tools/testing_language_guard.rs -o "$RUNNER_TEMP/attoxp_guard_tests"
           "$RUNNER_TEMP/attoxp_guard_tests"
+      - name: Rust mutation generator negative and positive tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 -D warnings --test tools/negative_mutants.rs -o "$RUNNER_TEMP/attoxp_mutant_tests"
+          "$RUNNER_TEMP/attoxp_mutant_tests"
       - name: Audit tracked test scripts for Python tooling
         shell: bash
         run: |
