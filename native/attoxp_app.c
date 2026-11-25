@@ -41,7 +41,7 @@ struct axp_app {
   uint64_t trace;
   uint32_t stale_presses;
   axp_ui_result failure;
-  int started, closed, quarantined, committing, draining;
+  int started, starting, closed, quarantined, committing, draining;
 
   axp_wire_tree tree;
   axp_wire_tree stage;
@@ -218,19 +218,26 @@ static axp_ui_result app_submit(axp_app *a, const axp_ui_batch_v1 *b) {
       return AXP_UI_QUARANTINED;
     }
   }
-  a->committing = 0;
   memcpy(&a->tree, &a->stage, sizeof a->tree);
   a->revision++;
   uint8_t rev[8];
   for (int i = 0; i < 8; ++i) rev[i] = (uint8_t)(a->revision >> (8 * i));
   trace_mix(&a->trace, rev, sizeof rev);
   trace_mix(&a->trace, a->copied, b->encoded_size);
+  /* The committed() callback is still an adapter callback: do not permit it
+   * to recursively submit, drain or close the scene during publication. */
   if (a->adapter.committed) a->adapter.committed(a->adapter.ctx, a->revision);
+  a->committing = 0;
   return AXP_UI_OK;
 }
 
 axp_ui_result axp_app_submit(axp_app *a, const axp_ui_batch_v1 *batch) {
-  return a ? app_submit(a, batch) : AXP_UI_BAD_ARGUMENT;
+  if (!a) return AXP_UI_BAD_ARGUMENT;
+  /* The trusted native caller cannot re-enter while guest or adapter code
+   * holds a provisional view; the internal render() uses app_submit(). */
+  if (a->starting || a->draining || a->committing) return AXP_UI_REENTRANT;
+  if (!a->started) return AXP_UI_BAD_ARGUMENT;
+  return app_submit(a, batch);
 }
 
 /* Reads the whole view through the untrusted scalar boundary. */
@@ -374,8 +381,11 @@ axp_ui_result axp_app_start(axp_app *a) {
   if (a->closed) return AXP_UI_CLOSED_SCENE;
   if (a->started) return AXP_UI_BAD_ARGUMENT;
   a->started = 1;
+  a->starting = 1;
   a->state = a->guest.init();
-  return render(a);
+  const axp_ui_result result = render(a);
+  a->starting = 0;
+  return result;
 }
 
 axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
@@ -402,7 +412,7 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
 axp_ui_result axp_app_drain(axp_app *a) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
-  if (a->draining) return AXP_UI_REENTRANT;
+  if (a->starting || a->committing || a->draining) return AXP_UI_REENTRANT;
   a->draining = 1;
   axp_ui_result result = AXP_UI_OK;
   for (;;) {
@@ -435,7 +445,9 @@ axp_ui_result axp_app_drain(axp_app *a) {
 axp_ui_result axp_app_close(axp_app *a) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
-  if (a->committing) return AXP_UI_REENTRANT;
+  /* A guest reducer, initializer, or adapter callback must not close its
+   * own scene mid-transaction and then resume mutating the retired view. */
+  if (a->committing || a->starting || a->draining) return AXP_UI_REENTRANT;
   if (a->closed) return AXP_UI_CLOSED_SCENE;
   axp_mutex_lock(&a->queue_mu);
   a->closed = 1;
