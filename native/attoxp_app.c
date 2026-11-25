@@ -123,6 +123,13 @@ static axp_ui_result open_press_token(axp_app *a, uint32_t id, axp_handle *out) 
   uint64_t hi, lo;
   if (!random_u64(&hi) || !random_u64(&lo)) return AXP_UI_QUOTA;
   axp_mutex_lock(&a->queue_mu);
+  /* A generation must never wrap: 0 is invalid and a reused value could
+   * eventually revive a retired action token. Quarantine the scene when its
+   * finite generation space is exhausted, before publishing a new token. */
+  if (a->next_press_generation == UINT64_MAX) {
+    axp_mutex_unlock(&a->queue_mu);
+    return AXP_UI_QUOTA;
+  }
   const axp_handle token = {hi, lo, ++a->next_press_generation};
   a->press_tokens[id] = token;
   axp_mutex_unlock(&a->queue_mu);
