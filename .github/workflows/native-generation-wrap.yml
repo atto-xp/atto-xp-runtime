@@ -46,14 +46,10 @@ jobs:
           cp native/attoxp_app.c .build/mutated/native/attoxp_app.c
           cp tests/generation_exhaustion_test.c .build/mutated/tests/
           cp include/*.h .build/mutated/include/
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('.build/mutated/native/attoxp_app.c')
-          original=p.read_text()
-          guard='if (a->next_press_generation == UINT64_MAX)'
-          assert original.count(guard)==1, 'mutation did not match exact source'
-          p.write_text(original.replace(guard, 'if (0)'))
-          PY
+          rustc --edition=2021 -D warnings --test tools/negative_mutants.rs -o .build/generation_mutation_tests
+          .build/generation_mutation_tests
+          rustc --edition=2021 -D warnings tools/negative_mutants.rs -o .build/generation_mutator
+          .build/generation_mutator generation .build/mutated/native/attoxp_app.c
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -I.build/mutated/include -Ivendor/attoxp/atto-xp-abi/include -pthread \
             native/attoxp_handle_table.c native/attoxp_smoke.c \
