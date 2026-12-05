@@ -18,19 +18,16 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       - name: Compile and execute native host reference (NOT UI guest)
         run: make test
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned
+        with:
+          toolchain: stable
       - name: Negative control - production revoke-fence mutation must be detected
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p .build
-          python3 - <<'PY'
-          from pathlib import Path
-          src=Path('native/attoxp_handle_table.c').read_text()
-          needle='    e->live=0;\n    e->revoked=1;'
-          assert src.count(needle)==1, 'production revoke guard changed'
-          Path('.build/mutant_handle.c').write_text(src.replace(
-              needle,'    e->live=1;\n    e->revoked=1;',1))
-          PY
+          rustc --edition=2021 -D warnings tools/negative_mutants.rs -o .build/negative_mutants
+          .build/negative_mutants native .build/mutant_handle.c
           cc -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG -pthread \
             .build/mutant_handle.c tests/production_refinement.c -o .build/mutant_refinement
           set +e
