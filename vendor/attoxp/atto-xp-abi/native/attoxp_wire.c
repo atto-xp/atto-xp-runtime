@@ -11,6 +11,9 @@ static int64_t read_i64(const uint8_t *p) {
   return (int64_t)v;
 }
 static void put_bytes(axp_wire_writer *w, const void *src, size_t n) {
+  if (!w) return;
+  /* Refuse corrupted size/capacity and invalid backing storage *before*
+   * subtracting sizes or writing. A failed writer stays poisoned. */
   if (w->overflowed || w->size > w->capacity ||
       (n && (!src || !w->data)) || n > w->capacity - w->size) {
     w->overflowed = 1;
@@ -35,7 +38,8 @@ static void put_i64(axp_wire_writer *w, int64_t value) {
 void axp_wire_tree_init(axp_wire_tree *tree) { memset(tree, 0, sizeof(*tree)); }
 
 int axp_wire_valid_text(const uint8_t *s, size_t len) {
-  if (!s && len) return 0;
+  /* Public entrypoint: invalid text pointers must not be dereferenced. */
+  if (!s && len != 0) return 0;
   size_t i = 0;
   while (i < len) {
     const uint8_t c = s[i];
@@ -73,7 +77,9 @@ void axp_wire_cursor_init(axp_wire_cursor *c, const uint8_t *data, size_t size) 
 }
 
 int axp_wire_next(axp_wire_cursor *c, axp_wire_op *op) {
-  if (!c || !op || c->offset > c->size || (!c->data && c->size)) return -1;
+  /* Check bounds *before* subtraction or pointer arithmetic. A damaged
+   * cursor is a malformed input, never clean end-of-stream. */
+  if (!c || !op || c->offset > c->size || (c->size && !c->data)) return -1;
   if (c->offset == c->size) return 0;
   const size_t left = c->size - c->offset;
   const uint8_t *p = c->data + c->offset;
