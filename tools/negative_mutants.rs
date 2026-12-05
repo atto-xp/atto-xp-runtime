@@ -20,6 +20,9 @@ fn make_mutant(kind: &str, src: &str) -> Result<String, String> {
             "    e->live=0;\n    e->revoked=1;",
             "    e->live=1;\n    e->revoked=1;",
         ),
+        "generation" => replace_once(
+            src, "if (a->next_press_generation == UINT64_MAX)", "if (0)",
+        ),
         "tlc" => {
             let renamed = replace_once(
                 src,
@@ -36,6 +39,7 @@ fn execute(kind: &str, path: &Path) -> Result<(), String> {
     let source = match kind {
         "native" => "native/attoxp_handle_table.c",
         "tlc" => "formal/HandleLifecycle.tla",
+        "generation" => "native/attoxp_app.c",
         _ => return Err(format!("unknown mutation target: {kind}")),
     };
     let raw = fs::read_to_string(source).map_err(|e| format!("{source}: {e}"))?;
@@ -49,7 +53,7 @@ fn execute(kind: &str, path: &Path) -> Result<(), String> {
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.len() != 2 {
-        eprintln!("usage: negative_mutants native|tlc OUTPUT_PATH");
+        eprintln!("usage: negative_mutants native|tlc|generation OUTPUT_PATH");
         return ExitCode::FAILURE;
     }
     match execute(&args[0], Path::new(&args[1])) {
@@ -97,6 +101,15 @@ mod tests {
         assert!(make_mutant("tlc", duplicated).is_err());
         let guards = "MODULE HandleLifecycle\n  /\\ pins > 0\n  /\\ pins > 0";
         assert!(make_mutant("tlc", guards).is_err());
+    }
+
+    #[test]
+    fn generation_changes_exactly_one_guard() {
+        let guard = "if (a->next_press_generation == UINT64_MAX)";
+        assert_eq!(make_mutant("generation", &format!("before {guard} after")).unwrap(),
+            "before if (0) after");
+        assert!(make_mutant("generation", "").is_err());
+        assert!(make_mutant("generation", &format!("{guard} {guard}")).is_err());
     }
 
     #[test]
