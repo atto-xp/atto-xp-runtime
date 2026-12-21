@@ -131,13 +131,21 @@ int axp_wire_next(axp_wire_cursor *c, axp_wire_op *op) {
 
 static int known_kind(uint8_t kind) {
   return kind == AXP_NODE_COLUMN || kind == AXP_NODE_ROW ||
-         kind == AXP_NODE_TEXT || kind == AXP_NODE_BUTTON;
+         kind == AXP_NODE_TEXT || kind == AXP_NODE_BUTTON ||
+         kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER;
 }
 static int is_container(uint8_t kind) {
   return kind == AXP_NODE_COLUMN || kind == AXP_NODE_ROW;
 }
+/* Interactive kinds carry a nonzero action and open a press token in the
+ * runtime; the guest reducer, not the host, gives the action meaning. */
+static int is_interactive(uint8_t kind) {
+  return kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH ||
+         kind == AXP_NODE_SLIDER;
+}
 static int has_text(uint8_t kind) {
-  return kind == AXP_NODE_TEXT || kind == AXP_NODE_BUTTON;
+  return kind == AXP_NODE_TEXT || kind == AXP_NODE_BUTTON ||
+         kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER;
 }
 static int valid_id(uint32_t id) { return id >= 1 && id <= AXP_UI_MAX_NODES; }
 
@@ -186,7 +194,7 @@ axp_ui_result axp_wire_validate(const axp_wire_tree *before, const uint8_t *data
             return AXP_UI_BAD_ARGUMENT;
         }
         if (op.id == 1 && op.parent != 0) return AXP_UI_BAD_ARGUMENT;
-        if (op.action != 0 && op.kind != AXP_NODE_BUTTON) return AXP_UI_BAD_ARGUMENT;
+        if (op.action != 0 && !is_interactive(op.kind)) return AXP_UI_BAD_ARGUMENT;
         if (op.text_len > AXP_UI_MAX_TEXT_BYTES) return AXP_UI_QUOTA;
         if (op.text_len != 0 && !has_text(op.kind)) return AXP_UI_BAD_ARGUMENT;
         if (!axp_wire_valid_text(op.text, op.text_len)) return AXP_UI_BAD_ARGUMENT;
@@ -205,7 +213,7 @@ axp_ui_result axp_wire_validate(const axp_wire_tree *before, const uint8_t *data
         if (!axp_wire_valid_text(op.text, op.text_len)) return AXP_UI_BAD_ARGUMENT;
         break;
       case AXP_WIRE_SET_ACTION:
-        if (!n->live || n->kind != AXP_NODE_BUTTON) return AXP_UI_BAD_ARGUMENT;
+        if (!n->live || !is_interactive(n->kind)) return AXP_UI_BAD_ARGUMENT;
         n->action = op.action;
         break;
       case AXP_WIRE_REMOVE:
