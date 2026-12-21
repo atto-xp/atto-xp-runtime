@@ -11,7 +11,11 @@ static int64_t read_i64(const uint8_t *p) {
   return (int64_t)v;
 }
 static void put_bytes(axp_wire_writer *w, const void *src, size_t n) {
-  if (w->overflowed || n > w->capacity - w->size) {
+  if (!w) return;
+  /* Refuse corrupted size/capacity and invalid backing storage *before*
+   * subtracting sizes or writing. A failed writer stays poisoned. */
+  if (w->overflowed || w->size > w->capacity ||
+      (n && (!src || !w->data)) || n > w->capacity - w->size) {
     w->overflowed = 1;
     return;
   }
@@ -34,6 +38,8 @@ static void put_i64(axp_wire_writer *w, int64_t value) {
 void axp_wire_tree_init(axp_wire_tree *tree) { memset(tree, 0, sizeof(*tree)); }
 
 int axp_wire_valid_text(const uint8_t *s, size_t len) {
+  /* Public entrypoint: invalid text pointers must not be dereferenced. */
+  if (!s && len != 0) return 0;
   size_t i = 0;
   while (i < len) {
     const uint8_t c = s[i];
@@ -71,6 +77,9 @@ void axp_wire_cursor_init(axp_wire_cursor *c, const uint8_t *data, size_t size) 
 }
 
 int axp_wire_next(axp_wire_cursor *c, axp_wire_op *op) {
+  /* Check bounds *before* subtraction or pointer arithmetic. A damaged
+   * cursor is a malformed input, never clean end-of-stream. */
+  if (!c || !op || c->offset > c->size || (c->size && !c->data)) return -1;
   if (c->offset == c->size) return 0;
   const size_t left = c->size - c->offset;
   const uint8_t *p = c->data + c->offset;
@@ -132,10 +141,24 @@ static int has_text(uint8_t kind) {
 }
 static int valid_id(uint32_t id) { return id >= 1 && id <= AXP_UI_MAX_NODES; }
 
+/* Treat both trees and the wire byte span as disjoint address ranges.
+ * Comparing only tree pointer equality misses partially overlapping buffers;
+ * memcpy on them is undefined, and a wire buffer inside the output gets
+ * overwritten before parsing. Subtraction avoids address-end overflow. */
+static int ranges_overlap(const void *a, size_t an,
+                          const void *b, size_t bn) {
+  const uintptr_t ai = (uintptr_t)a, bi = (uintptr_t)b;
+  if (an == 0 || bn == 0) return 0;
+  return ai <= bi ? bi - ai < an : ai - bi < bn;
+}
+
 axp_ui_result axp_wire_validate(const axp_wire_tree *before, const uint8_t *data,
                                 size_t size, uint32_t operation_count,
                                 axp_wire_tree *t) {
   if (!before || !data || !t || size == 0 || size > ATTOXP_UI_MAX_BYTES)
+    return AXP_UI_BAD_ARGUMENT;
+  if (ranges_overlap(before, sizeof(*before), t, sizeof(*t)) ||
+      ranges_overlap(data, size, t, sizeof(*t)))
     return AXP_UI_BAD_ARGUMENT;
   if (operation_count == 0 || operation_count > ATTOXP_UI_MAX_OPS)
     return AXP_UI_QUOTA;
