@@ -473,6 +473,13 @@ int main(void) {
   test_submit_abi();
   test_concurrent_press();
   test_smoke_waits_for_visibility();
+  /* Destroying a live, unclosed app must still release its scene cleanly. */
+  {
+    rec r; axp_app *a = make(&r, &GOOD);
+    assert(axp_app_start(a) == AXP_UI_OK);
+    assert(axp_app_press(a, r.nodes[3].token) == AXP_UI_QUEUED);
+    axp_app_destroy(a);
+  }
   puts("app runtime tests: PASS");
   return 0;
 }
