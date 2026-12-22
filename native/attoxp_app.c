@@ -3,6 +3,7 @@
 #endif
 #include "../include/attoxp_app.h"
 #include "../include/attoxp_handle_table.h"
+#include "../include/attoxp_cond.h"
 #include "attoxp_wire_v1.h"
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +51,9 @@ struct axp_app {
   uint8_t encoded[ATTOXP_UI_MAX_BYTES];
   uint8_t copied[ATTOXP_UI_MAX_BYTES];
 
-  axp_mutex queue_mu; /* guards the queue and press_tokens */
+  axp_mutex queue_mu; /* guards the queue, tokens and callback reservations */
+  axp_cond posts_idle;
+  size_t inflight_posts; /* reservations made before queue_mu is released */
   axp_handle queue[QUEUE_CAPACITY];
   uint32_t queue_head, queue_count;
   /* Live press tokens by node id; all zero when the node has none. These are not
@@ -372,7 +375,13 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
     free(a);
     return AXP_UI_QUOTA;
   }
+  if (axp_cond_init(&a->posts_idle) != 0) {
+    axp_mutex_destroy(&a->queue_mu);
+    free(a);
+    return AXP_UI_QUOTA;
+  }
   if (axp_table_init(&a->table) != AXP_H_OK) {
+    axp_cond_destroy(&a->posts_idle);
     axp_mutex_destroy(&a->queue_mu);
     free(a);
     return AXP_UI_QUOTA;
@@ -383,6 +392,7 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
       axp_table_open(&a->table, a->principal, HANDLE_KIND_SCENE, scene_hi, scene_lo,
                      &a->scene) != AXP_H_OK) {
     axp_table_destroy(&a->table);
+    axp_cond_destroy(&a->posts_idle);
     axp_mutex_destroy(&a->queue_mu);
     free(a);
     return AXP_UI_QUOTA;
@@ -415,14 +425,22 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
     result = AXP_UI_QUARANTINED;
   } else if (find_press_token(a, from_ui(token)) == 0) {
     result = AXP_UI_STALE;
-  } else if (a->queue_count == QUEUE_CAPACITY) {
+  } else if (a->queue_count == QUEUE_CAPACITY || a->inflight_posts == SIZE_MAX) {
     result = AXP_UI_QUOTA;
   } else {
     a->queue[(a->queue_head + a->queue_count) % QUEUE_CAPACITY] = from_ui(token);
     a->queue_count++;
+    /* The reservation protects the app through the complete post_drain call.
+     * Destruction waits for it after close revokes new admissions. */
+    a->inflight_posts++;
   }
   axp_mutex_unlock(&a->queue_mu);
-  if (result == AXP_UI_QUEUED) a->adapter.post_drain(a->adapter.ctx, a);
+  if (result == AXP_UI_QUEUED) {
+    a->adapter.post_drain(a->adapter.ctx, a);
+    axp_mutex_lock(&a->queue_mu);
+    if (--a->inflight_posts == 0) axp_cond_signal(&a->posts_idle);
+    axp_mutex_unlock(&a->queue_mu);
+  }
   return result;
 }
 
@@ -481,7 +499,9 @@ void axp_app_destroy(axp_app *a) {
   /* Destruction is terminal even when the caller forgot an explicit close.
    * Revoke queued work and close the scene before tearing down the table;
    * otherwise a live handle would make table destruction fail busy while
-   * its mutex is still discarded with the enclosing allocation. */
+   * its mutex is still discarded with the enclosing allocation. Admitted
+   * post_drain callbacks hold an in-flight reservation through the call,
+   * so wait for those to drain before freeing the app. */
   axp_mutex_lock(&a->queue_mu);
   if (!a->closed) {
     a->closed = 1;
@@ -489,10 +509,14 @@ void axp_app_destroy(axp_app *a) {
     a->queue_count = 0;
     memset(a->press_tokens, 0, sizeof a->press_tokens);
   }
+  while (a->inflight_posts != 0) axp_cond_wait(&a->posts_idle, &a->queue_mu);
   axp_mutex_unlock(&a->queue_mu);
   axp_table_close_scene(&a->table, a->principal.app, a->principal.scene);
   const axp_h_status destroyed = axp_table_destroy(&a->table);
-  if (destroyed == AXP_H_OK) axp_mutex_destroy(&a->queue_mu);
+  if (destroyed == AXP_H_OK) {
+    axp_cond_destroy(&a->posts_idle);
+    axp_mutex_destroy(&a->queue_mu);
+  }
   free(a);
 }
 

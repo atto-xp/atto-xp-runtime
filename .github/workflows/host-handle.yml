@@ -25,6 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rustc --version
           mkdir -p .build
           rustc --edition=2021 -D warnings tools/negative_mutants.rs -o .build/negative_mutants
           .build/negative_mutants native .build/mutant_handle.c
@@ -40,6 +41,25 @@ jobs:
             exit 1
           fi
           grep -F 'Assertion' .build/mutant.log
+      - name: Compile Rust mutation driver and run its fail-closed unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 -D warnings --test tests/native_mutations.rs -o .build/native_mutations_unit
+          .build/native_mutations_unit
+          rustc --edition=2021 -D warnings tests/native_mutations.rs -o .build/native_mutations
+      - name: Negative control - Rust runner kills native revoke-fence mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          .build/native_mutations revoke
+      - name: Negative control - Rust runner kills post_drain quiescence mutation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          .build/native_mutations quiescence
       - name: ASan and UBSan host reference
         run: make asan
       - name: App runtime under TSan
