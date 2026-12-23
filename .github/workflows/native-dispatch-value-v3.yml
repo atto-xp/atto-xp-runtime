@@ -203,7 +203,7 @@ jobs:
           grep -F 'Assertion' "$work/out"
           echo 'ATTOXP_V3_WRONG_THREAD_RESTORE_MUTATION_KILLED=PASS'
 
-      - name: Kill native v3 wrong-action queue-head substitution
+      - name: Kill native v3 FIFO admission-order inversion
         shell: bash
         run: |
           set -euo pipefail
@@ -214,17 +214,17 @@ jobs:
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
           rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
-          "$work/mutate" "$work/native/attoxp_app.c" 'queue_take_dispatch(a, sequence, &pressed);' 'queue_take_dispatch(a, a->queue_dispatch_sequences[a->queue_head], &pressed);'
+          "$work/mutate" "$work/native/attoxp_app.c" 'a->queue_dispatch_sequences[a->queue_head] != sequence' 'a->queue_dispatch_sequences[a->queue_head] == sequence'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
             vendor/attoxp/atto-xp-abi/native/attoxp_wire.c \
-            tests/dispatch_value_v3_test.c -o "$work/mutant"
+            tests/dispatch_value_v3_fifo_test.c -o "$work/mutant"
           status=0
           "$work/mutant" >"$work/out" 2>&1 || status=$?
-          if test "$status" -eq 0; then echo 'ATTOXP_V3_MIXED_ACTION_SELECTION_MUTATION_SURVIVED' >&2; exit 1; fi
+          if test "$status" -eq 0; then echo 'ATTOXP_V3_FIFO_ADMISSION_ORDER_MUTATION_SURVIVED' >&2; exit 1; fi
           grep -F 'Assertion' "$work/out"
-          echo 'ATTOXP_V3_MIXED_ACTION_SELECTION_MUTATION_KILLED=PASS'
+          echo 'ATTOXP_V3_FIFO_ADMISSION_ORDER_MUTATION_KILLED=PASS'
 
       - name: Kill native global registry quota bypass
         shell: bash
