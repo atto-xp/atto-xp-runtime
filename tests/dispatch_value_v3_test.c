@@ -6,6 +6,7 @@
 #undef ATTOXP_DISPATCH_LIFETIME_MAIN_SYMBOL
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
 _Static_assert(offsetof(axp_adapter_v3, base)==0, "v3 must preserve v2 prefix");
@@ -417,9 +418,10 @@ static void test_quarantine_skips_retired_context(void) {
   assert(axp_app_press(app,h.native.recorder.button)==AXP_UI_QUEUED);
   assert(axp_dispatch_value_settle(h.values[0])==AXP_UI_QUARANTINED);
   assert(axp_app_quarantined(app));
-  h.adapter_retired=1;
+  h.adapter_retired=1; /* settle must not touch the retired adapter context */
   assert(axp_dispatch_value_settle(h.values[1])==AXP_UI_QUARANTINED);
   assert(axp_app_pending_dispatches(app)==0);
+  h.adapter_retired=0; /* close legitimately checks the UI thread */
   assert(axp_app_close(app)==AXP_UI_OK);
   axp_app_destroy(app);
   drop_host(&h.native);
