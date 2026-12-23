@@ -30,6 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p .build
           rustc --edition=2021 -D warnings --test tools/mutate_dispatch_source.rs -o .build/mutate_dispatch_source_test
           .build/mutate_dispatch_source_test
       - name: Exercise production native C lifetime tickets under ASan/UBSan
