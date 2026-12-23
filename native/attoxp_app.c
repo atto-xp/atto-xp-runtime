@@ -811,6 +811,23 @@ axp_ui_result axp_app_drain(axp_app *a) {
 
 axp_ui_result axp_app_close(axp_app *a) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
+  /* Native state first: a quarantined scene is already revoked, so closing
+   * it must not consult a platform adapter context the owner may have
+   * retired. Only the non-quarantined path needs the UI-thread check. */
+  axp_mutex_lock(&a->queue_mu);
+  const int already_closed = a->closed;
+  const int already_quarantined = a->quarantined;
+  axp_mutex_unlock(&a->queue_mu);
+  if (already_closed) return AXP_UI_CLOSED_SCENE;
+  if (already_quarantined) {
+    axp_mutex_lock(&a->queue_mu);
+    a->closed = 1;
+    a->queue_count = 0;
+    memset(a->press_tokens, 0, sizeof a->press_tokens);
+    axp_mutex_unlock(&a->queue_mu);
+    axp_table_close_scene(&a->table, a->principal.app, a->principal.scene);
+    return AXP_UI_OK;
+  }
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
   /* A guest reducer, initializer, or adapter callback must not close its
    * own scene mid-transaction and then resume mutating the retired view. */
