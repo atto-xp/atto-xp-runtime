@@ -75,14 +75,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original='attempt<4u;'
-          assert source.count(original)==1, "zero-entropy retry bound drift"
-          p.write_text(source.replace(original,'attempt<5u;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'attempt<4u;' 'attempt<5u;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Wl,--wrap=getentropy \
             -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
@@ -107,14 +101,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original='l.nonce_hi == r.nonce_hi && l.nonce_lo == r.nonce_lo'
-          assert source.count(original)==1
-          p.write_text(source.replace(original,'l.generation == r.generation'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'l.nonce_hi == r.nonce_hi && l.nonce_lo == r.nonce_lo' 'l.generation == r.generation'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -135,14 +123,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original='  e->state = 2;\n  *app = e->app;'
-          assert source.count(original)==1
-          p.write_text(source.replace(original,'  e->state = 1;\n  *app = e->app;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" $'  e->state = 2;\n  *app = e->app;' $'  e->state = 1;\n  *app = e->app;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -163,14 +145,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original='    e->state = 0;\n    e->app = NULL;'
-          assert source.count(original)==1
-          p.write_text(source.replace(original,'    e->state = 2;\n    e->app = NULL;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" $'    e->state = 0;\n    e->app = NULL;' $'    e->state = 2;\n    e->app = NULL;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -191,15 +167,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original="      (void)axp_dispatch_value_cancel(value);"
-          changed="      (void)0;"
-          assert source.count(original)==1, "mutation source anchor drift"
-          p.write_text(source.replace(original,changed))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" '      (void)axp_dispatch_value_cancel(value);' '      (void)0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -221,15 +190,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original="if (e && e->state == 2) e->state = 1;"
-          changed="if (e && e->state == 2) e->state = 2;"
-          assert source.count(original)==1, "mutation source anchor drift"
-          p.write_text(source.replace(original,changed))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'if (e && e->state == 2) e->state = 1;' 'if (e && e->state == 2) e->state = 2;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -251,15 +213,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original="queue_take_dispatch(a, sequence, &pressed);"
-          changed="queue_take_dispatch(a, a->queue_dispatch_sequences[a->queue_head], &pressed);"
-          assert source.count(original)==1, "mutation source anchor drift"
-          p.write_text(source.replace(original,changed))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'queue_take_dispatch(a, sequence, &pressed);' 'queue_take_dispatch(a, a->queue_dispatch_sequences[a->queue_head], &pressed);'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -281,15 +236,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original="#define VALUE_REGISTRY_SLOTS 256u"
-          changed="#define VALUE_REGISTRY_SLOTS 257u"
-          assert source.count(original)==1, "mutation source anchor drift"
-          p.write_text(source.replace(original,changed))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" '#define VALUE_REGISTRY_SLOTS 256u' '#define VALUE_REGISTRY_SLOTS 257u'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -310,15 +258,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1]); source=p.read_text()
-          original='if (already_closed || already_quarantined) {'
-          assert source.count(original)==1, "late-context admission anchor drift"
-          p.write_text(source.replace(original,
-                                      'if (already_closed && already_quarantined) {'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'if (already_closed || already_quarantined) {' 'if (already_closed && already_quarantined) {'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \

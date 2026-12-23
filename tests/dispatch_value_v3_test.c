@@ -5,6 +5,7 @@
 #include "dispatch_ticket_lifetime_test.c"
 #undef ATTOXP_DISPATCH_LIFETIME_MAIN_SYMBOL
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <string.h>
