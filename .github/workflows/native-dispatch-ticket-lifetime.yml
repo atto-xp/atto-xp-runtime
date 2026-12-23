@@ -171,7 +171,7 @@ jobs:
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
           rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
-          "$work/mutate" "$work/native/attoxp_app.c" $'  if (axp_cond_init(&a->posts_idle) != 0) {\n    axp_mutex_destroy(&a->queue_mu);' $'  if (axp_cond_init(&a->posts_idle) != 0) {\n    (void)0;'
+          "$work/mutate" "$work/native/attoxp_app.c" $'  if (axp_table_init(&a->table) != AXP_H_OK) {\n    axp_cond_destroy(&a->posts_idle);\n    axp_mutex_destroy(&a->queue_mu);' $'  if (axp_table_init(&a->table) != AXP_H_OK) {\n    axp_cond_destroy(&a->posts_idle);\n    (void)0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
             -Wl,--wrap=getentropy \
