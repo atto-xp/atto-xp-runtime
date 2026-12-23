@@ -33,7 +33,7 @@ typedef struct retained_node {
   uint8_t text[MAX_TEXT_BYTES];
 } retained_node;
 
-struct axp_dispatch_ticket { axp_app *app; };
+struct axp_dispatch_ticket { axp_app *app; uint64_t sequence; };
 
 struct axp_app {
   axp_guest_v1 guest;
@@ -62,6 +62,10 @@ struct axp_app {
   axp_cond posts_idle;
   size_t inflight_posts; /* reservations made before queue_mu is released */
   axp_handle queue[QUEUE_CAPACITY];
+  /* 0 denotes v1 callback; each v2 event has a unique scene-local sequence.
+   * Cancel and settle target exactly their own queued event, not all events. */
+  uint64_t queue_dispatch_sequences[QUEUE_CAPACITY];
+  uint64_t next_dispatch_sequence;
   uint32_t queue_head, queue_count;
   /* Live press tokens by node id; all zero when the node has none. These are not
    * table handles: the table retires identities for a scene's whole life, while a
@@ -454,9 +458,14 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
   } else if (find_press_token(a, from_ui(token)) == 0) {
     result = AXP_UI_STALE;
   } else if (a->queue_count == QUEUE_CAPACITY || a->inflight_posts == SIZE_MAX ||
-             (ticket && a->dispatch_claims == MAX_DISPATCH_CLAIMS)) {    result = AXP_UI_QUOTA;
+             (ticket && (a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
+                         a->next_dispatch_sequence == UINT64_MAX))) {
+    result = AXP_UI_QUOTA;
   } else {
-    a->queue[(a->queue_head + a->queue_count) % QUEUE_CAPACITY] = from_ui(token);
+    const uint32_t slot = (a->queue_head + a->queue_count) % QUEUE_CAPACITY;
+    a->queue[slot] = from_ui(token);
+    if (ticket) ticket->sequence = ++a->next_dispatch_sequence;
+    a->queue_dispatch_sequences[slot] = ticket ? ticket->sequence : 0;
     a->queue_count++;
     /* The reservation protects the app through the complete post_drain call.
      * Destruction waits for it after close revokes new admissions. */
@@ -478,6 +487,29 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
   } else {
     free(ticket);  }
   return result;
+}
+
+/* queue_mu required. Remove exactly one v2 event; preserve the relative
+ * order of all surviving v1/v2 events even when the ring has wrapped.
+ * A cancellation MUST withdraw its pending event before releasing the
+ * lifetime claim, or another ticket could accidentally run that action. */
+static int queue_take_dispatch(axp_app *a, uint64_t sequence,
+                               axp_handle *token) {
+  if (sequence == 0) return 0;
+  for (uint32_t pos = 0; pos < a->queue_count; ++pos) {
+    const uint32_t slot = (a->queue_head + pos) % QUEUE_CAPACITY;
+    if (a->queue_dispatch_sequences[slot] != sequence) continue;
+    if (token) *token = a->queue[slot];
+    for (uint32_t j = pos + 1; j < a->queue_count; ++j) {
+      const uint32_t from = (a->queue_head + j) % QUEUE_CAPACITY;
+      const uint32_t to = (a->queue_head + j - 1) % QUEUE_CAPACITY;
+      a->queue[to] = a->queue[from];
+      a->queue_dispatch_sequences[to] = a->queue_dispatch_sequences[from];
+    }
+    --a->queue_count;
+    return 1;
+  }
+  return 0;
 }
 
 /* Reclaim only after both the owner and every v2 scheduler claim relinquish
@@ -508,19 +540,42 @@ axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket) {
   if (!ticket) return AXP_UI_BAD_ARGUMENT;
   axp_app *a = ticket->app;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
+  /* The caller retains its ticket for a later attempt if we cannot enter
+   * the UI's non-reentrant guest transaction. */
+  if (a->starting || a->committing || a->draining) return AXP_UI_REENTRANT;
+  a->draining = 1;
   axp_mutex_lock(&a->queue_mu);
   const int closed = a->closed || a->destroy_requested;
   const int quarantined = a->quarantined;
+  axp_handle token = {0};
+  const int found = !closed && !quarantined &&
+      queue_take_dispatch(a, ticket->sequence, &token);
+  const uint32_t node_id = found ? find_press_token(a, token) : 0;
   axp_mutex_unlock(&a->queue_mu);
-  const axp_ui_result result =
-      closed ? AXP_UI_CLOSED_SCENE :
-      quarantined ? AXP_UI_QUARANTINED : axp_app_drain(a);
+
+  axp_ui_result result = AXP_UI_OK;
+  if (closed) result = AXP_UI_CLOSED_SCENE;
+  else if (quarantined) result = AXP_UI_QUARANTINED;
+  else if (!found) result = AXP_UI_STALE;
+  else if (node_id == 0) ++a->stale_presses;
+  else {
+    const int64_t action = a->tree.nodes[node_id].action;
+    if (action != 0) {
+      a->state = a->guest.update(a->state, action);
+      result = render(a);
+    }
+  }
+  a->draining = 0;
   release_dispatch_claim(ticket);
   return result;
 }
 
 void axp_dispatch_cancel(axp_dispatch_ticket *ticket) {
   if (!ticket) return;
+  axp_app *a = ticket->app;
+  axp_mutex_lock(&a->queue_mu);
+  (void)queue_take_dispatch(a, ticket->sequence, NULL);
+  axp_mutex_unlock(&a->queue_mu);
   release_dispatch_claim(ticket);
 }
 
@@ -535,6 +590,9 @@ uint32_t axp_app_pending_dispatches(axp_app *a) {
 axp_ui_result axp_app_drain(axp_app *a) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
+  /* v2 settlement is per-ticket; a bulk drain could execute events whose
+   * owners later cancel, violating cancellation semantics. */
+  if (a->post_drain_ticket) return AXP_UI_UNSUPPORTED;
   if (a->starting || a->committing || a->draining) return AXP_UI_REENTRANT;
   a->draining = 1;
   axp_ui_result result = AXP_UI_OK;

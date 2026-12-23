@@ -26,6 +26,12 @@ jobs:
             "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           (cd vendor/attoxp && sha256sum -c SHA256SUMS)
           clang --version
+      - name: Verify Rust mutation tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 -D warnings --test tools/mutate_dispatch_source.rs -o .build/mutate_dispatch_source_test
+          .build/mutate_dispatch_source_test
       - name: Exercise production native C lifetime tickets under ASan/UBSan
         shell: bash
         run: |
@@ -93,15 +99,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          needle='(void)axp_table_destroy(&a->table);'
-          assert s.count(needle)==1, 'constructor cleanup source changed'
-          p.write_text(s.replace(needle,'(void)0;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" '    axp_table_destroy(&a->table);' '    (void)0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
             -Wl,--wrap=getentropy \
@@ -124,15 +123,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          needle='if (token) *token = a->queue[slot];'
-          assert s.count(needle)==1, 'dispatch selection source changed'
-          p.write_text(s.replace(needle, 'if (token) *token = a->queue[a->queue_head];'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'if (token) *token = a->queue[slot];' 'if (token) *token = a->queue[a->queue_head];'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -153,15 +145,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          needle='  *out = NULL;'
-          assert s.count(needle)==1, 'output zeroing source changed'
-          p.write_text(s.replace(needle,'  (void)out;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" '  *out = NULL;' '  (void)out;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
             -Wl,--wrap=getentropy \
@@ -184,16 +169,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$PWD/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          needle='  if (axp_table_init(&a->table) != AXP_H_OK) {\n    (void)axp_mutex_destroy(&a->queue_mu);'
-          assert s.count(needle)==1, 'constructor partial cleanup anchor drift'
-          p.write_text(s.replace(needle,
-            '  if (axp_table_init(&a->table) != AXP_H_OK) {\n    (void)0;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" $'  if (axp_cond_init(&a->posts_idle) != 0) {\n    axp_mutex_destroy(&a->queue_mu);' $'  if (axp_cond_init(&a->posts_idle) != 0) {\n    (void)0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Wl,--wrap=pthread_mutex_init -Wl,--wrap=pthread_mutex_destroy \
             -Wl,--wrap=getentropy \
@@ -217,15 +194,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$root/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          path=Path(sys.argv[1])
-          source=path.read_text()
-          guard='if (ticket) ++a->dispatch_claims;'
-          assert source.count(guard)==1, 'source guard drift'
-          path.write_text(source.replace(guard,'if (ticket) a->dispatch_claims += 0;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'if (ticket) ++a->dispatch_claims;' 'if (ticket) a->dispatch_claims += 0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -250,15 +220,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$root/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          path=Path(sys.argv[1])
-          source=path.read_text()
-          guard='const int closed = a->closed || a->destroy_requested;'
-          assert source.count(guard)==1
-          path.write_text(source.replace(guard,'const int closed = 0;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'const int closed = a->closed || a->destroy_requested;' 'const int closed = 0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -283,15 +246,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$root/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          marker='(void)queue_take_dispatch(a, ticket->sequence, NULL);'
-          assert s.count(marker)==1, 'queue cancellation guard drift'
-          p.write_text(s.replace(marker,'(void)0;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" '(void)queue_take_dispatch(a, ticket->sequence, NULL);' '(void)0;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -315,16 +271,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$root/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          needle='queue_take_dispatch(a, ticket->sequence, &token);'
-          assert s.count(needle)==1
-          p.write_text(s.replace(
-            needle,'queue_take_dispatch(a, a->queue_dispatch_sequences[a->queue_head], &token);'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'queue_take_dispatch(a, ticket->sequence, &token);' 'queue_take_dispatch(a, a->queue_dispatch_sequences[a->queue_head], &token);'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
@@ -348,15 +296,8 @@ jobs:
           mkdir -p "$work/native"
           ln -s "$root/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
-          python3 - "$work/native/attoxp_app.c" <<'PY'
-          from pathlib import Path
-          import sys
-          p=Path(sys.argv[1])
-          s=p.read_text()
-          needle='if (a->post_drain_ticket) return AXP_UI_UNSUPPORTED;'
-          assert s.count(needle)==1
-          p.write_text(s.replace(needle,'if (0) return AXP_UI_UNSUPPORTED;'))
-          PY
+          rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
+          "$work/mutate" "$work/native/attoxp_app.c" 'if (a->post_drain_ticket) return AXP_UI_UNSUPPORTED;' 'if (0) return AXP_UI_UNSUPPORTED;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \

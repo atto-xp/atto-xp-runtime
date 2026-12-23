@@ -240,7 +240,7 @@ static void test_cancel_settle_schedule_matrix(void) {
         assert(axp_app_pending_events(a)==3-step);
         assert(axp_app_state(a)==(int64_t)updates);
         assert(axp_app_revision(a)==updates+1);
-        assert(host.recorder.commits==updates+1);
+        assert(host.recorder.commits==(int)(updates+1));
       }
       char expected[8];
       int n=snprintf(expected,sizeof expected,"n=%u",updates);
