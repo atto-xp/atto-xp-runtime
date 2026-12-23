@@ -298,7 +298,7 @@ jobs:
           ln -s "$root/include" "$work/include"
           cp native/attoxp_app.c "$work/native/attoxp_app.c"
           rustc --edition=2021 -D warnings tools/mutate_dispatch_source.rs -o "$work/mutate"
-          "$work/mutate" "$work/native/attoxp_app.c" 'if (a->post_drain_ticket) return AXP_UI_UNSUPPORTED;' 'if (0) return AXP_UI_UNSUPPORTED;'
+          "$work/mutate" "$work/native/attoxp_app.c" 'if (a->post_drain_ticket || a->post_drain_value) return AXP_UI_UNSUPPORTED;' 'if (0) return AXP_UI_UNSUPPORTED;'
           clang -std=c11 -O0 -g -Wall -Wextra -Werror -pedantic -UNDEBUG \
             -pthread -Iinclude -Ivendor/attoxp/atto-xp-abi/include \
             native/attoxp_handle_table.c "$work/native/attoxp_app.c" \
