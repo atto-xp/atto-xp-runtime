@@ -13,12 +13,17 @@ extern "C" {
 
 #define AXP_SMOKE_READY_TICKS 6000u /* two minutes at the adapters' 20 ms tick */
 
-typedef enum axp_smoke_op { AXP_SMOKE_END = 0, AXP_SMOKE_EXPECT = 1, AXP_SMOKE_PRESS = 2 } axp_smoke_op;
+typedef enum axp_smoke_op {
+  AXP_SMOKE_END = 0,
+  AXP_SMOKE_EXPECT = 1,
+  AXP_SMOKE_PRESS = 2,
+  AXP_SMOKE_PICK = 3 /* move a slider to the integer in `text` */
+} axp_smoke_op;
 
 typedef struct axp_smoke_step {
   axp_smoke_op op;
   uint32_t node;
-  const char *text; /* EXPECT only */
+  const char *text; /* EXPECT and PICK */
 } axp_smoke_step;
 
 typedef struct axp_smoke_script {
@@ -40,6 +45,8 @@ typedef struct axp_smoke_driver {
   /* Optional. Return 1 once the app is really on screen; the script waits for it, so
    * a pass cannot come from widgets no one could see. NULL means no gate (host tests). */
   int (*ready)(void *ctx);
+  /* Optional. Move the native slider to `value` as if the user had let go there. */
+  int (*pick)(void *ctx, uint32_t node, int64_t value);
 } axp_smoke_driver;
 
 typedef enum axp_smoke_status { AXP_SMOKE_RUNNING = 0, AXP_SMOKE_PASS = 1, AXP_SMOKE_FAIL = 2 } axp_smoke_status;

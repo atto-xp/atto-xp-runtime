@@ -8,9 +8,9 @@
  *   native press -> token check -> bounded queue -> recheck on UI thread
  *     -> guest update -> render
  *
- * Threading: everything except axp_app_press, axp_dispatch_cancel and
+ * Threading: everything except axp_app_press, axp_app_press_slider, axp_dispatch_cancel and
  * axp_app_pending_dispatches runs on the UI thread. Adapters must not call
- * back into the app except axp_app_press, or consume v2 dispatch tickets by
+ * back into the app except axp_app_press and axp_app_press_slider, or consume v2 dispatch tickets by
  * settle/cancel. Producer threads must be stopped and joined before destroy.
  * Legacy v1 post_drain(raw app*) remains caller-quiescence-only; prefer
  * v3 for retry-safe and duplicate-safe value-ticket callbacks. */
@@ -37,10 +37,10 @@ typedef struct axp_adapter_v1 {
   void (*post_drain)(void *ctx, axp_app *app);
   /* `text` is NUL-terminated valid UTF-8, borrowed for this call. Append to
    * `parent` (0 = scene root). `press_token` is non-NULL only for buttons,
-   * switches and sliders: keep its value and hand it to axp_app_press from the
-   * native callback. A switch's `text` is "0" or "1"; a slider's is a decimal
-   * integer. The press carries no value: the guest decides the new state, which
-   * comes back through set_text. Return AXP_UI_UNSUPPORTED for a kind the
+   * switches and sliders. Keep its value and hand it to axp_app_press from the
+   * native callback, or to axp_app_press_slider for a slider. A switch's `text`
+   * is "0" or "1"; read a slider's with axp_wire_parse_slider. The guest decides
+   * the new state, which comes back through set_text. Return AXP_UI_UNSUPPORTED for a kind the
    * adapter cannot draw. */
   axp_ui_result (*create_node)(void *ctx, uint32_t id, uint32_t kind, uint32_t parent,
                                const char *text, const axp_ui_handle_v1 *press_token);
@@ -107,6 +107,11 @@ axp_ui_result axp_app_start(axp_app *app);
 /* Any thread. Returns AXP_UI_QUEUED once admitted; the token is checked again
  * on the UI thread because the button may be gone by then. */
 axp_ui_result axp_app_press(axp_app *app, axp_ui_handle_v1 token);
+/* The same for a slider, with the value the user picked. Call it when the user
+ * lets go, not during the drag. A slider refuses axp_app_press and every other
+ * kind refuses this, with AXP_UI_BAD_ARGUMENT. AXP_UI_STALE also covers a value
+ * outside the slider's current range. */
+axp_ui_result axp_app_press_slider(axp_app *app, axp_ui_handle_v1 token, int64_t value);
 axp_ui_result axp_app_drain(axp_app *app);
 /* Applies an externally encoded batch. Needs the host's app pointer: the bare
  * axp_ui_submit_v1 has no trusted caller context and stays fail-closed in atto-xp-abi. */

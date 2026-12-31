@@ -1,6 +1,7 @@
 #include "../include/attoxp_smoke.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static axp_smoke_status fail(axp_smoke *s, const char *why, const char *detail) {
@@ -42,6 +43,11 @@ axp_smoke_status axp_smoke_tick(axp_smoke *s, axp_app *app, const axp_smoke_driv
     }
     case AXP_SMOKE_PRESS:
       if (!d->press(d->ctx, step->node)) return fail(s, "cannot press", NULL);
+      s->step++;
+      return AXP_SMOKE_RUNNING;
+    case AXP_SMOKE_PICK:
+      if (!d->pick || !d->pick(d->ctx, step->node, strtoll(step->text, NULL, 10)))
+        return fail(s, "cannot pick", step->text);
       s->step++;
       return AXP_SMOKE_RUNNING;
     case AXP_SMOKE_END: {

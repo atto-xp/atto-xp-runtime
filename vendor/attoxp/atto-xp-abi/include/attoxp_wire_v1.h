@@ -26,6 +26,7 @@ extern "C" {
 
 #define AXP_UI_MAX_NODES 128u
 #define AXP_UI_MAX_TEXT_BYTES 512u
+#define AXP_UI_MAX_SLIDER_STEPS 1000000u
 
 typedef enum axp_wire_op_code {
   AXP_WIRE_CREATE = 1,
@@ -50,12 +51,19 @@ typedef struct axp_wire_cursor {
   size_t offset;
 } axp_wire_cursor;
 
+typedef struct axp_wire_slider {
+  int64_t value;
+  int64_t min;
+  int64_t max;
+} axp_wire_slider;
+
 typedef struct axp_wire_node {
   uint8_t live;
   uint8_t kind;
   uint32_t parent;
   uint32_t children;
   int64_t action;
+  axp_wire_slider slider; /* all zero unless kind is AXP_NODE_SLIDER */
 } axp_wire_node;
 
 /* Index 0 is unused so that a node's id is its index. */
@@ -77,6 +85,11 @@ void axp_wire_tree_init(axp_wire_tree *tree);
 /* Strict UTF-8: rejects overlongs, surrogates, > U+10FFFF, truncation, and NUL
  * (native toolkits take C strings, so NUL would silently truncate text). */
 int axp_wire_valid_text(const uint8_t *text, size_t len);
+
+/* Parses a slider's "value min max" text. Returns 1 with *slider filled, or 0 if
+ * the text is not three canonical decimal integers separated by single spaces,
+ * or min < max, min <= value <= max or the step limit does not hold. */
+int axp_wire_parse_slider(const uint8_t *text, size_t len, axp_wire_slider *slider);
 
 void axp_wire_cursor_init(axp_wire_cursor *cursor, const uint8_t *data, size_t size);
 /* Returns 1 with *op filled, 0 at a clean end, -1 on malformed input. */

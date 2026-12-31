@@ -271,11 +271,11 @@ static void test_hostile_guests(void) {
 }
 
 /* ---- switch and slider ----
- * state = level * 2 + on: column[switch "0"/"1" (action 1), slider "<level>"
- * (action 2), button "swap" (action 3)]. Action 3 sets state 1000, where the
- * switch's slot becomes a button. */
+ * state = level * 2 + on: column[switch "0"/"1" (action 1), slider "<level> 0 500"
+ * (actions 10..510), button "swap" (action 3)]. Action 3 sets state 1000, where
+ * the switch's slot becomes a button. */
 static int64_t c_update(int64_t s, int64_t action) {
-  return action == 1 ? s ^ 1 : action == 2 ? s + 2 : action == 3 ? 1000 : s;
+  return action == 1 ? s ^ 1 : action == 3 ? 1000 : action >= 10 ? (action - 10) * 2 + (s & 1) : s;
 }
 static int64_t c_count(int64_t s) { (void)s; return 4; }
 static int64_t c_kind(int64_t s, int64_t n) {
@@ -283,12 +283,12 @@ static int64_t c_kind(int64_t s, int64_t n) {
   if (n == 1) return s == 1000 ? AXP_NODE_BUTTON : AXP_NODE_SWITCH;
   return n == 2 ? AXP_NODE_SLIDER : AXP_NODE_BUTTON;
 }
-static int64_t c_action(int64_t s, int64_t n) { (void)s; return n; }
+static int64_t c_action(int64_t s, int64_t n) { (void)s; return n == 2 ? 10 : n; }
 static const char *c_text(int64_t s, int64_t n) {
   if (n == 0) return "";
   if (n == 1) return s & 1 ? "1" : "0";
   if (n == 3) return "swap";
-  snprintf(g_text_buf, sizeof g_text_buf, "%lld", (long long)(s / 2));
+  snprintf(g_text_buf, sizeof g_text_buf, "%lld 0 500", (long long)(s / 2));
   return g_text_buf;
 }
 static int64_t c_len(int64_t s, int64_t n) { return (int64_t)strlen(c_text(s, n)); }
@@ -299,14 +299,14 @@ static void test_switch_and_slider_presses(void) {
   rec r; axp_app *a = make(&r, &CONTROLS);
   assert(axp_app_start(a) == AXP_UI_OK);
   assert(r.nodes[2].kind == AXP_NODE_SWITCH && !strcmp(r.nodes[2].text, "0"));
-  assert(r.nodes[3].kind == AXP_NODE_SLIDER && !strcmp(r.nodes[3].text, "0"));
+  assert(r.nodes[3].kind == AXP_NODE_SLIDER && !strcmp(r.nodes[3].text, "0 0 500"));
   assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED);
   assert(axp_app_drain(a) == AXP_UI_OK);
-  assert(!strcmp(r.nodes[2].text, "1") && !strcmp(r.nodes[3].text, "0"));
-  assert(axp_app_press(a, r.nodes[3].token) == AXP_UI_QUEUED);
+  assert(!strcmp(r.nodes[2].text, "1") && !strcmp(r.nodes[3].text, "0 0 500"));
+  assert(axp_app_press_slider(a, r.nodes[3].token, 1) == AXP_UI_QUEUED);
   assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED);
   assert(axp_app_drain(a) == AXP_UI_OK);
-  assert(!strcmp(r.nodes[2].text, "0") && !strcmp(r.nodes[3].text, "1"));
+  assert(!strcmp(r.nodes[2].text, "0") && !strcmp(r.nodes[3].text, "1 0 500"));
   assert(r.creates == 4 && r.removes == 0); /* updated in place */
   finish(a);
 }
@@ -318,7 +318,7 @@ static void test_switch_token_dies_when_its_kind_changes(void) {
   const axp_ui_handle_v1 sw = r.nodes[2].token, slider = r.nodes[3].token;
   assert(axp_app_press(a, r.nodes[4].token) == AXP_UI_QUEUED);
   assert(axp_app_press(a, sw) == AXP_UI_QUEUED);
-  assert(axp_app_press(a, slider) == AXP_UI_QUEUED);
+  assert(axp_app_press_slider(a, slider, 9) == AXP_UI_QUEUED);
   assert(axp_app_drain(a) == AXP_UI_OK);
   assert(r.nodes[2].kind == AXP_NODE_BUTTON);
   assert(axp_app_state(a) == 1000 && axp_app_stale_presses(a) == 2);
@@ -333,6 +333,123 @@ static void test_controls_cannot_have_children(void) {
   axp_guest_v1 g = CONTROLS;
   g.node_parent = c_parent_switch; expect_quarantine(&g);
   g.node_parent = c_parent_slider; expect_quarantine(&g);
+}
+
+/* ---- slider values ----
+ * State is the value. The slider owns actions 1000 + (v - min); a "narrow"
+ * button (action 1) sets state 5 and shrinks the range from -10..100 to 0..10. */
+static int64_t v_update(int64_t s, int64_t action) {
+  if (action == 1) return 5 + 1000000;
+  const int narrow = s >= 1000000;
+  return narrow ? 1000000 + (action - 1000) : action - 1000 - 10;
+}
+static int64_t v_count(int64_t s) { (void)s; return 3; }
+static int64_t v_kind(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : n == 1 ? AXP_NODE_SLIDER : AXP_NODE_BUTTON; }
+static int64_t v_action(int64_t s, int64_t n) { (void)s; return n == 1 ? 1000 : n == 2 ? 1 : 0; }
+static const char *v_text(int64_t s, int64_t n) {
+  if (n == 0) return "";
+  if (n == 2) return "narrow";
+  if (s >= 1000000) snprintf(g_text_buf, sizeof g_text_buf, "%lld 0 10", (long long)(s - 1000000));
+  else snprintf(g_text_buf, sizeof g_text_buf, "%lld -10 100", (long long)s);
+  return g_text_buf;
+}
+static int64_t v_len(int64_t s, int64_t n) { return (int64_t)strlen(v_text(s, n)); }
+static int64_t v_byte(int64_t s, int64_t n, int64_t p) { return (uint8_t)v_text(s, n)[p]; }
+static const axp_guest_v1 SLIDER = {g_major, g_minor, g_init, v_update, v_count, v_kind, g_parent, v_action, v_len, v_byte};
+
+static void test_slider_reports_the_picked_value(void) {
+  rec r; axp_app *a = make(&r, &SLIDER);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  const axp_ui_handle_v1 slider = r.nodes[2].token, button = r.nodes[3].token;
+  static const int64_t picks[] = {42, -10, 100, 0, 0};
+  for (size_t i = 0; i < sizeof picks / sizeof picks[0]; ++i) {
+    assert(axp_app_press_slider(a, slider, picks[i]) == AXP_UI_QUEUED);
+    assert(axp_app_drain(a) == AXP_UI_OK);
+    assert(axp_app_state(a) == picks[i]);
+  }
+  assert(!strcmp(r.nodes[2].text, "0 -10 100"));
+  /* Each kind takes only its own call, and nothing is queued on refusal. */
+  assert(axp_app_press(a, slider) == AXP_UI_BAD_ARGUMENT);
+  assert(axp_app_press_slider(a, button, 1) == AXP_UI_BAD_ARGUMENT);
+  assert(axp_app_press_slider(a, slider, -11) == AXP_UI_STALE);
+  assert(axp_app_press_slider(a, slider, 101) == AXP_UI_STALE);
+  assert(axp_app_press_slider(a, slider, INT64_MIN) == AXP_UI_STALE);
+  axp_ui_handle_v1 forged = slider; forged.nonce_lo ^= 1;
+  assert(axp_app_press_slider(a, forged, 1) == AXP_UI_STALE);
+  assert(axp_app_press_slider(NULL, slider, 1) == AXP_UI_BAD_ARGUMENT);
+  assert(axp_app_pending_events(a) == 0 && axp_app_state(a) == 0);
+  finish(a);
+}
+
+/* Values stay with their own events, and one that no longer fits is dropped. */
+static void test_slider_range_is_rechecked_when_it_runs(void) {
+  rec r; axp_app *a = make(&r, &SLIDER);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  const axp_ui_handle_v1 slider = r.nodes[2].token;
+  assert(axp_app_press_slider(a, slider, 77) == AXP_UI_QUEUED);
+  assert(axp_app_press(a, r.nodes[3].token) == AXP_UI_QUEUED);
+  assert(axp_app_press_slider(a, slider, 50) == AXP_UI_QUEUED); /* fits only -10..100 */
+  assert(axp_app_press_slider(a, slider, 7) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(axp_app_state(a) == 1000007 && axp_app_stale_presses(a) == 1);
+  assert(!strcmp(r.nodes[2].text, "7 0 10"));
+  assert(axp_app_press_slider(a, slider, 11) == AXP_UI_STALE); /* new range at the door too */
+  finish(a);
+}
+
+static const char *bad_slider_text;
+static int64_t bad_slider_len(int64_t s, int64_t n) { return n == 1 ? (int64_t)strlen(bad_slider_text) : v_len(s, n); }
+static int64_t bad_slider_byte(int64_t s, int64_t n, int64_t p) { return n == 1 ? (uint8_t)bad_slider_text[p] : v_byte(s, n, p); }
+static int64_t v_action_overflow(int64_t s, int64_t n) { return n == 1 ? INT64_MAX - 109 : v_action(s, n); }
+static int64_t v_action_negative(int64_t s, int64_t n) { return n == 1 ? -1 : v_action(s, n); }
+static int64_t v_action_none(int64_t s, int64_t n) { return n == 1 ? 0 : v_action(s, n); }
+static void test_slider_bad_views(void) {
+  axp_guest_v1 g = SLIDER;
+  g.node_text_len = bad_slider_len; g.node_text_byte = bad_slider_byte;
+  static const char *const bad[] = {"", "5", "5 0 4", "0 0 0", "0 0 1000001", "0 0 x"};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) { bad_slider_text = bad[i]; expect_quarantine(&g); }
+  g = SLIDER; g.node_action = v_action_overflow; expect_quarantine(&g);
+  g = SLIDER; g.node_action = v_action_negative; expect_quarantine(&g);
+  /* Action 0 is a read-only slider, not an error. */
+  g = SLIDER; g.node_action = v_action_none;
+  rec r; axp_app *a = make(&r, &g);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  assert(axp_app_press_slider(a, r.nodes[2].token, 42) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK && axp_app_state(a) == 0);
+  finish(a);
+}
+
+/* The v2 and v3 adapters settle one event at a time, in any order for v2. */
+static axp_dispatch_ticket *tickets[4];
+static axp_dispatch_value_v3 values[4];
+static int posted;
+static void post_ticket(void *c, axp_dispatch_ticket *t) { (void)c; tickets[posted++] = t; }
+static axp_ui_result post_value(void *c, axp_dispatch_value_v3 v) { (void)c; values[posted++] = v; return AXP_UI_OK; }
+static void test_slider_values_follow_their_tickets(void) {
+  rec r; memset(&r, 0, sizeof r); atomic_init(&r.drains, 0); r.on_ui = 1;
+  axp_adapter_v2 v2 = {adapter_for(&r), post_ticket};
+  v2.base.struct_size = sizeof v2;
+  axp_app *a = NULL;
+  posted = 0;
+  assert(axp_app_create(&SLIDER, &v2.base, &a) == AXP_UI_OK && axp_app_start(a) == AXP_UI_OK);
+  for (int i = 0; i < 3; ++i) assert(axp_app_press_slider(a, r.nodes[2].token, 10 * (i + 1)) == AXP_UI_QUEUED);
+  assert(axp_dispatch_settle(tickets[1]) == AXP_UI_OK && axp_app_state(a) == 20);
+  assert(axp_dispatch_settle(tickets[2]) == AXP_UI_OK && axp_app_state(a) == 30);
+  axp_dispatch_cancel(tickets[0]);
+  assert(axp_app_state(a) == 30);
+  finish(a);
+
+  memset(&r, 0, sizeof r); atomic_init(&r.drains, 0); r.on_ui = 1;
+  axp_adapter_v3 v3 = {{adapter_for(&r), NULL}, post_value};
+  v3.base.base.struct_size = sizeof v3;
+  posted = 0;
+  assert(axp_app_create(&SLIDER, &v3.base.base, &a) == AXP_UI_OK && axp_app_start(a) == AXP_UI_OK);
+  for (int i = 0; i < 3; ++i) assert(axp_app_press_slider(a, r.nodes[2].token, 10 * (i + 1)) == AXP_UI_QUEUED);
+  assert(axp_dispatch_value_cancel(values[0]) == AXP_UI_OK);
+  assert(axp_dispatch_value_settle(values[1]) == AXP_UI_OK && axp_app_state(a) == 20);
+  assert(axp_dispatch_value_settle(values[2]) == AXP_UI_OK && axp_app_state(a) == 30);
+  assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_BAD_ARGUMENT);
+  finish(a);
 }
 
 /* A later hostile view must not disturb what is already on screen. */
@@ -611,7 +728,7 @@ static void test_smoke_waits_for_visibility(void) {
   rec r; axp_app *a = make(&r, &GOOD);
   assert(axp_app_start(a) == AXP_UI_OK);
   const axp_smoke_script script = {"t", steps, 1, axp_app_trace(a)};
-  axp_smoke_driver d = {NULL, no_press, count_read, fake_ready};
+  axp_smoke_driver d = {NULL, no_press, count_read, fake_ready, NULL};
   axp_smoke smoke;
 
   /* Becomes visible on the fourth tick: nothing is read before that. */
@@ -651,6 +768,10 @@ int main(void) {
   test_switch_and_slider_presses();
   test_switch_token_dies_when_its_kind_changes();
   test_controls_cannot_have_children();
+  test_slider_reports_the_picked_value();
+  test_slider_range_is_rechecked_when_it_runs();
+  test_slider_bad_views();
+  test_slider_values_follow_their_tickets();
   test_quarantine_after_good_commit();
   test_mid_commit_adapter_failure();
   test_reentry_from_inside_a_commit_denied();
