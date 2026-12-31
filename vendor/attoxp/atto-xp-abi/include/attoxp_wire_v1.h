@@ -21,6 +21,9 @@
 extern "C" {
 #endif
 
+#define ATTOXP_WIRE_MAJOR 1
+#define ATTOXP_WIRE_MINOR 0
+
 #define AXP_UI_MAX_NODES 128u
 #define AXP_UI_MAX_TEXT_BYTES 512u
 

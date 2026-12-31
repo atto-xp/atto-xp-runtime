@@ -36,8 +36,12 @@ typedef struct axp_adapter_v1 {
    * must not run the drain synchronously. */
   void (*post_drain)(void *ctx, axp_app *app);
   /* `text` is NUL-terminated valid UTF-8, borrowed for this call. Append to
-   * `parent` (0 = scene root). `press_token` is non-NULL only for buttons: keep
-   * its value and hand it to axp_app_press from the native click callback. */
+   * `parent` (0 = scene root). `press_token` is non-NULL only for buttons,
+   * switches and sliders: keep its value and hand it to axp_app_press from the
+   * native callback. A switch's `text` is "0" or "1"; a slider's is a decimal
+   * integer. The press carries no value: the guest decides the new state, which
+   * comes back through set_text. Return AXP_UI_UNSUPPORTED for a kind the
+   * adapter cannot draw. */
   axp_ui_result (*create_node)(void *ctx, uint32_t id, uint32_t kind, uint32_t parent,
                                const char *text, const axp_ui_handle_v1 *press_token);
   axp_ui_result (*set_text)(void *ctx, uint32_t id, const char *text);

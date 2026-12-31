@@ -55,7 +55,7 @@ static axp_ui_result rec_create(void *c, uint32_t id, uint32_t kind, uint32_t pa
   rec_node *n = &r->nodes[id];
   n->live = 1; n->kind = kind; n->parent = parent;
   strcpy(n->text, text);
-  assert((token != NULL) == (kind == AXP_NODE_BUTTON));
+  assert((token != NULL) == (kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER));
   if (token) n->token = *token;
   return AXP_UI_OK;
 }
@@ -221,6 +221,7 @@ static int64_t h_count_neg(int64_t s) { (void)s; return -1; }
 static int64_t h_count_huge(int64_t s) { (void)s; return INT64_MAX; }
 static int64_t h_count_over(int64_t s) { (void)s; return AXP_UI_MAX_NODES + 1; }
 static int64_t h_kind_bad(int64_t s, int64_t n) { (void)s; (void)n; return 99; }
+static int64_t h_kind_above(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : AXP_NODE_SLIDER + 1; }
 static int64_t h_parent_self(int64_t s, int64_t n) { (void)s; return n; }
 static int64_t h_parent_forward(int64_t s, int64_t n) { (void)s; return n == 0 ? -1 : n + 1; }
 static int64_t h_parent_neg(int64_t s, int64_t n) { (void)s; return n == 0 ? -1 : -5; }
@@ -253,6 +254,7 @@ static void test_hostile_guests(void) {
   HOSTILE(node_count, h_count_huge);
   HOSTILE(node_count, h_count_over);
   HOSTILE(node_kind, h_kind_bad);
+  HOSTILE(node_kind, h_kind_above); /* first kind past the last known one */
   HOSTILE(node_parent, h_parent_self);
   HOSTILE(node_parent, h_parent_forward);
   HOSTILE(node_parent, h_parent_neg);
@@ -266,6 +268,71 @@ static void test_hostile_guests(void) {
   { axp_guest_v1 g = GOOD; g.node_text_len = h_len_one; g.node_text_byte = h_byte_nul; expect_quarantine(&g); }
   { axp_guest_v1 g = GOOD; g.node_text_len = h_len_two; g.node_text_byte = h_byte_overlong; expect_quarantine(&g); }
   { axp_guest_v1 g = GOOD; g.node_text_len = h_text_on_col; g.node_text_byte = h_byte_a; expect_quarantine(&g); }
+}
+
+/* ---- switch and slider ----
+ * state = level * 2 + on: column[switch "0"/"1" (action 1), slider "<level>"
+ * (action 2), button "swap" (action 3)]. Action 3 sets state 1000, where the
+ * switch's slot becomes a button. */
+static int64_t c_update(int64_t s, int64_t action) {
+  return action == 1 ? s ^ 1 : action == 2 ? s + 2 : action == 3 ? 1000 : s;
+}
+static int64_t c_count(int64_t s) { (void)s; return 4; }
+static int64_t c_kind(int64_t s, int64_t n) {
+  if (n == 0) return AXP_NODE_COLUMN;
+  if (n == 1) return s == 1000 ? AXP_NODE_BUTTON : AXP_NODE_SWITCH;
+  return n == 2 ? AXP_NODE_SLIDER : AXP_NODE_BUTTON;
+}
+static int64_t c_action(int64_t s, int64_t n) { (void)s; return n; }
+static const char *c_text(int64_t s, int64_t n) {
+  if (n == 0) return "";
+  if (n == 1) return s & 1 ? "1" : "0";
+  if (n == 3) return "swap";
+  snprintf(g_text_buf, sizeof g_text_buf, "%lld", (long long)(s / 2));
+  return g_text_buf;
+}
+static int64_t c_len(int64_t s, int64_t n) { return (int64_t)strlen(c_text(s, n)); }
+static int64_t c_byte(int64_t s, int64_t n, int64_t p) { return (uint8_t)c_text(s, n)[p]; }
+static const axp_guest_v1 CONTROLS = {g_major, g_minor, g_init, c_update, c_count, c_kind, g_parent, c_action, c_len, c_byte};
+
+static void test_switch_and_slider_presses(void) {
+  rec r; axp_app *a = make(&r, &CONTROLS);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  assert(r.nodes[2].kind == AXP_NODE_SWITCH && !strcmp(r.nodes[2].text, "0"));
+  assert(r.nodes[3].kind == AXP_NODE_SLIDER && !strcmp(r.nodes[3].text, "0"));
+  assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(!strcmp(r.nodes[2].text, "1") && !strcmp(r.nodes[3].text, "0"));
+  assert(axp_app_press(a, r.nodes[3].token) == AXP_UI_QUEUED);
+  assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(!strcmp(r.nodes[2].text, "0") && !strcmp(r.nodes[3].text, "1"));
+  assert(r.creates == 4 && r.removes == 0); /* updated in place */
+  finish(a);
+}
+
+/* A press admitted for a switch must not reach the button that replaced it. */
+static void test_switch_token_dies_when_its_kind_changes(void) {
+  rec r; axp_app *a = make(&r, &CONTROLS);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  const axp_ui_handle_v1 sw = r.nodes[2].token, slider = r.nodes[3].token;
+  assert(axp_app_press(a, r.nodes[4].token) == AXP_UI_QUEUED);
+  assert(axp_app_press(a, sw) == AXP_UI_QUEUED);
+  assert(axp_app_press(a, slider) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(r.nodes[2].kind == AXP_NODE_BUTTON);
+  assert(axp_app_state(a) == 1000 && axp_app_stale_presses(a) == 2);
+  assert(axp_app_press(a, sw) == AXP_UI_STALE);
+  finish(a);
+}
+
+/* Like a button, neither control may have children. */
+static int64_t c_parent_switch(int64_t s, int64_t n) { (void)s; return n == 0 ? -1 : n == 3 ? 1 : 0; }
+static int64_t c_parent_slider(int64_t s, int64_t n) { (void)s; return n == 0 ? -1 : n == 3 ? 2 : 0; }
+static void test_controls_cannot_have_children(void) {
+  axp_guest_v1 g = CONTROLS;
+  g.node_parent = c_parent_switch; expect_quarantine(&g);
+  g.node_parent = c_parent_slider; expect_quarantine(&g);
 }
 
 /* A later hostile view must not disturb what is already on screen. */
@@ -581,6 +648,9 @@ int main(void) {
   test_wrong_thread();
   test_abi_negotiation();
   test_hostile_guests();
+  test_switch_and_slider_presses();
+  test_switch_token_dies_when_its_kind_changes();
+  test_controls_cannot_have_children();
   test_quarantine_after_good_commit();
   test_mid_commit_adapter_failure();
   test_reentry_from_inside_a_commit_denied();
