@@ -175,6 +175,13 @@ static uint32_t find_press_token(const axp_app *a, axp_handle token) {
   return 0;
 }
 
+/* Kinds whose native widget gets a press token. Mirrors is_interactive() in the
+ * vendored attoxp_wire.c, which is static there. */
+static int interactive_kind(uint8_t kind) {
+  return kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH ||
+         kind == AXP_NODE_SLIDER;
+}
+
 static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
   char text[MAX_TEXT_BYTES + 1u];
   retained_node *r = &a->retained[op->id];
@@ -188,7 +195,7 @@ static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
       r->text_len = op->text_len;
       axp_ui_handle_v1 ui_token;
       const axp_ui_handle_v1 *token = NULL;
-      if (op->kind == AXP_NODE_BUTTON) {
+      if (interactive_kind(op->kind)) {
         axp_handle opened_token;
         const axp_ui_result opened = open_press_token(a, op->id, &opened_token);
         if (opened != AXP_UI_OK) return opened;
@@ -278,7 +285,7 @@ static axp_ui_result pull_view(axp_app *a, uint32_t *out_count) {
   for (int64_t i = 0; i < count; ++i) {
     staged_node *n = &a->view[i];
     const int64_t kind = g->node_kind(state, i);
-    if (kind < AXP_NODE_COLUMN || kind > AXP_NODE_BUTTON) return AXP_UI_BAD_ARGUMENT;
+    if (kind < AXP_NODE_COLUMN || kind > AXP_NODE_SLIDER) return AXP_UI_BAD_ARGUMENT;
     const int64_t parent = g->node_parent(state, i);
     /* parent < node makes a cycle unrepresentable. */
     if (i == 0 ? parent != -1 : (parent < 0 || parent >= i)) return AXP_UI_BAD_ARGUMENT;
