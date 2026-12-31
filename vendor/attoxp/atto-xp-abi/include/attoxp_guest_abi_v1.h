@@ -27,8 +27,10 @@ typedef enum axp_node_kind {
   /* Interactive like BUTTON: text carries "0" or "1"; a press sends the
    * node's action to update() and the guest reducer decides the toggle. */
   AXP_NODE_SWITCH = 5,
-  /* Interactive like BUTTON: text carries a decimal integer value; a press
-   * sends the node's action to update() and the guest decides the step. */
+  /* Text carries "value min max" as decimal integers, for example "42 0 100".
+   * The action is the first of a block with one action per value: when the
+   * user picks v, update() gets action + (v - min). An action of 0 makes the
+   * slider read-only. See docs/SLIDER.md. */
   AXP_NODE_SLIDER = 6
 } axp_node_kind;
 

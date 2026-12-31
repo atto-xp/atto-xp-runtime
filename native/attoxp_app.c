@@ -69,6 +69,7 @@ struct axp_app {
   /* 0 denotes v1 callback; each v2 event has a unique scene-local sequence.
    * Cancel and settle target exactly their own queued event, not all events. */
   uint64_t queue_dispatch_sequences[QUEUE_CAPACITY];
+  int64_t queue_values[QUEUE_CAPACITY]; /* picked value; 0 unless a slider */
   uint64_t next_dispatch_sequence;
   uint32_t queue_head, queue_count;
   /* Live press tokens by node id; all zero when the node has none. These are not
@@ -76,6 +77,9 @@ struct axp_app {
    * long-running scene rebuilds buttons without limit. Each token gets fresh random
    * nonces and a generation that never repeats, so a stale one can never match. */
   axp_handle press_tokens[AXP_UI_MAX_NODES + 1u];
+  /* Slider ranges by node id, all zero for other kinds. The tree has them too,
+   * but only the UI thread may read the tree and presses come from any thread. */
+  axp_wire_slider press_ranges[AXP_UI_MAX_NODES + 1u];
   uint64_t next_press_generation;
 };
 
@@ -161,7 +165,16 @@ static axp_ui_result open_press_token(axp_app *a, uint32_t id, axp_handle *out) 
 static void revoke_press_token(axp_app *a, uint32_t id) {
   axp_mutex_lock(&a->queue_mu);
   memset(&a->press_tokens[id], 0, sizeof a->press_tokens[id]);
+  memset(&a->press_ranges[id], 0, sizeof a->press_ranges[id]);
   axp_mutex_unlock(&a->queue_mu);
+}
+static axp_ui_result set_press_range(axp_app *a, uint32_t id, const axp_wire_op *op) {
+  axp_wire_slider range;
+  if (!axp_wire_parse_slider(op->text, op->text_len, &range)) return AXP_UI_BAD_ARGUMENT;
+  axp_mutex_lock(&a->queue_mu);
+  a->press_ranges[id] = range;
+  axp_mutex_unlock(&a->queue_mu);
+  return AXP_UI_OK;
 }
 /* Caller holds queue_mu. Returns the node id, or 0 if no live token matches. */
 static uint32_t find_press_token(const axp_app *a, axp_handle token) {
@@ -173,6 +186,19 @@ static uint32_t find_press_token(const axp_app *a, axp_handle token) {
       return id;
   }
   return 0;
+}
+
+/* Caller holds queue_mu. Returns AXP_UI_QUEUED if the press may be queued.
+ * `picked` is NULL for a plain press. */
+static axp_ui_result admit_press(const axp_app *a, axp_handle token, const int64_t *picked) {
+  const uint32_t id = find_press_token(a, token);
+  if (id == 0) return AXP_UI_STALE;
+  const axp_wire_slider *range = &a->press_ranges[id];
+  const int is_slider = range->min < range->max;
+  if (is_slider != (picked != NULL)) return AXP_UI_BAD_ARGUMENT;
+  /* The guest may have narrowed the range while the user was dragging. */
+  if (picked && (*picked < range->min || *picked > range->max)) return AXP_UI_STALE;
+  return AXP_UI_QUEUED;
 }
 
 /* Kinds whose native widget gets a press token. Mirrors is_interactive() in the
@@ -196,6 +222,11 @@ static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
       axp_ui_handle_v1 ui_token;
       const axp_ui_handle_v1 *token = NULL;
       if (interactive_kind(op->kind)) {
+        /* Range first: a published slider token must never lack one. */
+        if (op->kind == AXP_NODE_SLIDER) {
+          const axp_ui_result ranged = set_press_range(a, op->id, op);
+          if (ranged != AXP_UI_OK) return ranged;
+        }
         axp_handle opened_token;
         const axp_ui_result opened = open_press_token(a, op->id, &opened_token);
         if (opened != AXP_UI_OK) return opened;
@@ -209,6 +240,10 @@ static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
       text[op->text_len] = '\0';
       memcpy(r->text, op->text, op->text_len);
       r->text_len = op->text_len;
+      if (a->stage.nodes[op->id].kind == AXP_NODE_SLIDER) {
+        const axp_ui_result ranged = set_press_range(a, op->id, op);
+        if (ranged != AXP_UI_OK) return ranged;
+      }
       return a->adapter.set_text(ctx, op->id, text);
     case AXP_WIRE_SET_ACTION:
       return AXP_UI_OK; /* Lives in the tree; the widget never sees actions. */
@@ -483,7 +518,8 @@ static axp_value_entry *value_find(axp_dispatch_value_v3 token) {
 /* Lock order on admission: value_registry_mu -> app.queue_mu; every other
  * operation releases value_registry_mu before touching app.queue_mu.
  * Never call a guest or adapter while either mutex is held. */
-static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token) {
+static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token,
+                                     const int64_t *picked) {
   /* Reject obvious invalid admissions before requesting OS entropy. These
    * checks are only advisory: close, quarantine, revocation and queue quotas
    * MUST be revalidated after random draws under the final registry/scene
@@ -492,7 +528,7 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token) {
   axp_ui_result preliminary = AXP_UI_QUEUED;
   if (a->closed || a->destroy_requested) preliminary = AXP_UI_CLOSED_SCENE;
   else if (a->quarantined) preliminary = AXP_UI_QUARANTINED;
-  else if (find_press_token(a, from_ui(token)) == 0) preliminary = AXP_UI_STALE;
+  else if ((preliminary = admit_press(a, from_ui(token), picked)) != AXP_UI_QUEUED) {}
   else if (a->queue_count == QUEUE_CAPACITY ||
            a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
            a->next_dispatch_sequence == UINT64_MAX)
@@ -516,7 +552,7 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token) {
   axp_ui_result result = AXP_UI_QUEUED;
   if (a->closed || a->destroy_requested) result = AXP_UI_CLOSED_SCENE;
   else if (a->quarantined) result = AXP_UI_QUARANTINED;
-  else if (find_press_token(a, from_ui(token)) == 0) result = AXP_UI_STALE;
+  else if ((result = admit_press(a, from_ui(token), picked)) != AXP_UI_QUEUED) {}
   else if (!entry || a->queue_count == QUEUE_CAPACITY ||
            a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
            a->next_dispatch_sequence == UINT64_MAX ||
@@ -529,6 +565,7 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token) {
     const uint32_t slot = (a->queue_head + a->queue_count) % QUEUE_CAPACITY;
     a->queue[slot] = from_ui(token);
     a->queue_dispatch_sequences[slot] = sequence;
+    a->queue_values[slot] = picked ? *picked : 0;
     ++a->queue_count;
     ++a->dispatch_claims; /* strong claim before any posted callback */
     entry->value = value;
@@ -549,8 +586,17 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token) {
   return result;
 }
 
+static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const int64_t *picked);
+
 axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
-  if (a && a->post_drain_value) return app_press_value(a, token);
+  return app_press(a, token, NULL);
+}
+axp_ui_result axp_app_press_slider(axp_app *a, axp_ui_handle_v1 token, int64_t value) {
+  return app_press(a, token, &value);
+}
+
+static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const int64_t *picked) {
+  if (a && a->post_drain_value) return app_press_value(a, token, picked);
   if (!a) return AXP_UI_BAD_ARGUMENT;
   /* v2 has one heap-owned claim per successful post. Allocate BEFORE
    * queue_mu and before publishing an event so OOM cannot leave a ghost
@@ -567,8 +613,8 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
     result = AXP_UI_CLOSED_SCENE;
   } else if (a->quarantined) {
     result = AXP_UI_QUARANTINED;
-  } else if (find_press_token(a, from_ui(token)) == 0) {
-    result = AXP_UI_STALE;
+  } else if ((result = admit_press(a, from_ui(token), picked)) != AXP_UI_QUEUED) {
+    /* `result` says why */
   } else if (a->queue_count == QUEUE_CAPACITY || a->inflight_posts == SIZE_MAX ||
              (ticket && (a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
                          a->next_dispatch_sequence == UINT64_MAX))) {
@@ -578,6 +624,7 @@ axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
     a->queue[slot] = from_ui(token);
     if (ticket) ticket->sequence = ++a->next_dispatch_sequence;
     a->queue_dispatch_sequences[slot] = ticket ? ticket->sequence : 0;
+    a->queue_values[slot] = picked ? *picked : 0;
     a->queue_count++;
     /* The reservation protects the app through the complete post_drain call.
      * Destruction waits for it after close revokes new admissions. */
@@ -617,11 +664,39 @@ static int queue_take_dispatch(axp_app *a, uint64_t sequence,
       const uint32_t to = (a->queue_head + j - 1) % QUEUE_CAPACITY;
       a->queue[to] = a->queue[from];
       a->queue_dispatch_sequences[to] = a->queue_dispatch_sequences[from];
+      a->queue_values[to] = a->queue_values[from];
     }
     --a->queue_count;
     return 1;
   }
   return 0;
+}
+
+/* queue_mu required. The picked value of a queued v2/v3 event; read it before
+ * queue_take_dispatch removes the event. */
+static int64_t queued_value(const axp_app *a, uint64_t sequence) {
+  for (uint32_t pos = 0; pos < a->queue_count; ++pos) {
+    const uint32_t slot = (a->queue_head + pos) % QUEUE_CAPACITY;
+    if (a->queue_dispatch_sequences[slot] == sequence) return a->queue_values[slot];
+  }
+  return 0;
+}
+
+/* Runs one admitted press on the UI thread. An earlier event may have changed a
+ * slider's range since `picked` was queued, so check it again. */
+static axp_ui_result run_press(axp_app *a, uint32_t id, int64_t picked) {
+  const axp_wire_node *n = &a->tree.nodes[id];
+  int64_t action = n->action;
+  if (action == 0) return AXP_UI_OK;
+  if (n->kind == AXP_NODE_SLIDER) {
+    if (picked < n->slider.min || picked > n->slider.max) {
+      ++a->stale_presses;
+      return AXP_UI_OK;
+    }
+    action += picked - n->slider.min; /* cannot overflow: axp_wire_validate */
+  }
+  a->state = a->guest.update(a->state, action);
+  return render(a);
 }
 
 /* Reclaim only after both the owner and every v2 scheduler claim relinquish
@@ -663,6 +738,7 @@ axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket) {
   const int closed = a->closed || a->destroy_requested;
   const int quarantined = a->quarantined;
   axp_handle token = {0};
+  const int64_t picked = queued_value(a, ticket->sequence);
   const int found = !closed && !quarantined &&
       queue_take_dispatch(a, ticket->sequence, &token);
   const uint32_t node_id = found ? find_press_token(a, token) : 0;
@@ -673,13 +749,7 @@ axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket) {
   else if (quarantined) result = AXP_UI_QUARANTINED;
   else if (!found) result = AXP_UI_STALE;
   else if (node_id == 0) ++a->stale_presses;
-  else {
-    const int64_t action = a->tree.nodes[node_id].action;
-    if (action != 0) {
-      a->state = a->guest.update(a->state, action);
-      result = render(a);
-    }
-  }
+  else result = run_press(a, node_id, picked);
   a->draining = 0;
   release_dispatch_claim(ticket);
   return result;
@@ -785,6 +855,7 @@ axp_ui_result axp_dispatch_value_settle(axp_dispatch_value_v3 token) {
     return AXP_UI_QUEUED;
   }
   axp_handle pressed = {0};
+  const int64_t picked = queued_value(a, sequence);
   const int found = !closed && !quarantined &&
       queue_take_dispatch(a, sequence, &pressed);
   const uint32_t id = found ? find_press_token(a, pressed) : 0;
@@ -794,13 +865,7 @@ axp_ui_result axp_dispatch_value_settle(axp_dispatch_value_v3 token) {
   else if (quarantined) result = AXP_UI_QUARANTINED;
   else if (!found) result = AXP_UI_STALE;
   else if (id == 0) ++a->stale_presses;
-  else {
-    const int64_t action = a->tree.nodes[id].action;
-    if (action != 0) {
-      a->state = a->guest.update(a->state, action);
-      result = render(a);
-    }
-  }
+  else result = run_press(a, id, picked);
   a->draining = 0;
   value_retire(token, a);
   return result;
@@ -830,6 +895,7 @@ axp_ui_result axp_app_drain(axp_app *a) {
       break;
     }
     const axp_handle token = a->queue[a->queue_head];
+    const int64_t picked = a->queue_values[a->queue_head];
     a->queue_head = (a->queue_head + 1) % QUEUE_CAPACITY;
     a->queue_count--;
     /* The earlier event in this drain may have removed this button. */
@@ -840,10 +906,7 @@ axp_ui_result axp_app_drain(axp_app *a) {
       a->stale_presses++;
       continue;
     }
-    const int64_t action = a->tree.nodes[id].action;
-    if (action == 0) continue;
-    a->state = a->guest.update(a->state, action);
-    result = render(a);
+    result = run_press(a, id, picked);
     if (result != AXP_UI_OK) break;
   }
   a->draining = 0;

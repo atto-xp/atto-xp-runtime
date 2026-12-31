@@ -1,4 +1,4 @@
-4538e554a6a5d9a903b8ebffa8d2672f6c0f1ca7c2219f5f2a2d6e780e13f565  atto-xp-abi/include/attoxp_guest_abi_v1.h
+537983558ffdaf7f8b2058e00589c03211973c15dcec0101b60cca5cabc1c6f6  atto-xp-abi/include/attoxp_guest_abi_v1.h
 3ac722427362d2de776f40e560b7f873502524cde143826f2aa84af6688b21b7  atto-xp-abi/include/attoxp_ui_abi_v1.h
-b2070b092e234ac61848a6de0e60744bcb777ee00196babad9ee30d6909f17eb  atto-xp-abi/include/attoxp_wire_v1.h
-637da9e3f43898788fe5828f74de8f3dd45c94811e7f1c89e12b5f780134939f  atto-xp-abi/native/attoxp_wire.c
+a570ac7ee0a431abc6454001234ba0608f57291ff287e897ac1c8d63f9ffdd28  atto-xp-abi/include/attoxp_wire_v1.h
+075eb82be3054b0c51d83edd93c223337ec9daca5d89ecd36176c484aef442ff  atto-xp-abi/native/attoxp_wire.c
