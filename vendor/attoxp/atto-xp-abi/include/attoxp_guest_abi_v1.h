@@ -31,8 +31,22 @@ typedef enum axp_node_kind {
    * The action is the first of a block with one action per value: when the
    * user picks v, update() gets action + (v - min). An action of 0 makes the
    * slider read-only. See docs/SLIDER.md. */
-  AXP_NODE_SLIDER = 6
+  AXP_NODE_SLIDER = 6,
+  /* One line of text the user can edit. The host keeps what the user types.
+   * Text carries "label\nrevision\ncontents"; the host shows `contents` when
+   * the field first appears and when the revision changes. The action is the
+   * first of a block of AXP_FIELD_ACTIONS. See docs/TEXT_FIELD.md. */
+  AXP_NODE_FIELD = 7
 } axp_node_kind;
+
+/* A field whose action is A sends update() these actions. New text arrives as
+ * A + AXP_FIELD_START, then A + AXP_FIELD_BYTE + b for each byte b (1 to 255),
+ * then A + AXP_FIELD_END. Enter is A + AXP_FIELD_ENTER. */
+#define AXP_FIELD_START 0
+#define AXP_FIELD_BYTE 1
+#define AXP_FIELD_END 257
+#define AXP_FIELD_ENTER 258
+#define AXP_FIELD_ACTIONS 259
 
 /* Function table over the guest's exports. A table rather than direct calls
  * keeps the runtime testable with hostile guests written in C. */

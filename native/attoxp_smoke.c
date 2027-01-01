@@ -50,6 +50,11 @@ axp_smoke_status axp_smoke_tick(axp_smoke *s, axp_app *app, const axp_smoke_driv
         return fail(s, "cannot pick", step->text);
       s->step++;
       return AXP_SMOKE_RUNNING;
+    case AXP_SMOKE_TYPE:
+      if (!d->type || !d->type(d->ctx, step->node, step->text))
+        return fail(s, "cannot type", step->text);
+      s->step++;
+      return AXP_SMOKE_RUNNING;
     case AXP_SMOKE_END: {
       if (axp_app_revision(app) != s->script->final_revision) {
         char detail[80];

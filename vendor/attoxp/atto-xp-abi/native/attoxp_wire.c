@@ -73,6 +73,19 @@ int axp_wire_valid_text(const uint8_t *s, size_t len) {
   return 1;
 }
 
+int axp_wire_valid_line(const uint8_t *s, size_t len) {
+  if (!axp_wire_valid_text(s, len)) return 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (s[i] < 0x20 || s[i] == 0x7F) return 0;
+    /* C1 controls are C2 80..C2 9F. C2 is always a lead byte in valid UTF-8. */
+    if (s[i] == 0xC2 && s[i + 1] < 0xA0) return 0;
+    /* U+2028 and U+2029 are E2 80 A8 and E2 80 A9. */
+    if (s[i] == 0xE2 && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9))
+      return 0;
+  }
+  return 1;
+}
+
 /* Canonical only: no plus sign, leading zeros or "-0", so equal values always
  * have equal bytes. */
 static int parse_i64(const uint8_t *s, size_t len, size_t *at, int64_t *out) {
@@ -107,6 +120,28 @@ int axp_wire_parse_slider(const uint8_t *text, size_t len, axp_wire_slider *slid
       (uint64_t)s.max - (uint64_t)s.min > AXP_UI_MAX_SLIDER_STEPS)
     return 0;
   *slider = s;
+  return 1;
+}
+
+int axp_wire_parse_field(const uint8_t *text, size_t len, axp_wire_field *field) {
+  if (!text || !field) return 0;
+  axp_wire_field f;
+  size_t at = 0;
+  while (at < len && text[at] != '\n') at++;
+  f.label = text;
+  f.label_len = at;
+  if (at == 0 || at == len) return 0;
+  at++;
+  if (!parse_i64(text, len, &at, &f.revision) || f.revision < 0 || at >= len ||
+      text[at++] != '\n')
+    return 0;
+  f.contents = text + at;
+  f.contents_len = len - at;
+  if (f.contents_len > AXP_UI_MAX_FIELD_BYTES ||
+      !axp_wire_valid_line(f.label, f.label_len) ||
+      !axp_wire_valid_line(f.contents, f.contents_len))
+    return 0;
+  *field = f;
   return 1;
 }
 
@@ -173,7 +208,8 @@ int axp_wire_next(axp_wire_cursor *c, axp_wire_op *op) {
 static int known_kind(uint8_t kind) {
   return kind == AXP_NODE_COLUMN || kind == AXP_NODE_ROW ||
          kind == AXP_NODE_TEXT || kind == AXP_NODE_BUTTON ||
-         kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER;
+         kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER ||
+         kind == AXP_NODE_FIELD;
 }
 static int is_container(uint8_t kind) {
   return kind == AXP_NODE_COLUMN || kind == AXP_NODE_ROW;
@@ -182,11 +218,12 @@ static int is_container(uint8_t kind) {
  * runtime; the guest reducer, not the host, gives the action meaning. */
 static int is_interactive(uint8_t kind) {
   return kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH ||
-         kind == AXP_NODE_SLIDER;
+         kind == AXP_NODE_SLIDER || kind == AXP_NODE_FIELD;
 }
 static int has_text(uint8_t kind) {
   return kind == AXP_NODE_TEXT || kind == AXP_NODE_BUTTON ||
-         kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER;
+         kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER ||
+         kind == AXP_NODE_FIELD;
 }
 static int valid_id(uint32_t id) { return id >= 1 && id <= AXP_UI_MAX_NODES; }
 
@@ -194,6 +231,40 @@ static int valid_id(uint32_t id) { return id >= 1 && id <= AXP_UI_MAX_NODES; }
 static int valid_slider_action(const axp_wire_node *n) {
   return n->action == 0 ||
          (n->action > 0 && n->action <= INT64_MAX - (n->slider.max - n->slider.min));
+}
+
+/* Checks the text of kinds whose text has a structure, and keeps what it says. */
+static int accept_text(axp_wire_node *n, uint8_t kind, const axp_wire_op *op) {
+  if (kind == AXP_NODE_SLIDER)
+    return axp_wire_parse_slider(op->text, op->text_len, &n->slider);
+  if (kind == AXP_NODE_FIELD) {
+    axp_wire_field field;
+    if (!axp_wire_parse_field(op->text, op->text_len, &field)) return 0;
+    n->field_revision = field.revision;
+  }
+  return 1;
+}
+
+/* A field's action names the field, so blocks must be positive, fit in an i64
+ * and not overlap. Other kinds may use a field's actions, for example a button
+ * that does the same as Enter. */
+static axp_ui_result check_fields(const axp_wire_tree *t) {
+  int64_t actions[AXP_UI_MAX_FIELDS];
+  uint32_t count = 0;
+  for (uint32_t id = 1; id <= AXP_UI_MAX_NODES; ++id) {
+    const axp_wire_node *n = &t->nodes[id];
+    if (!n->live || n->kind != AXP_NODE_FIELD) continue;
+    if (n->action < 1 || n->action > INT64_MAX - (AXP_FIELD_ACTIONS - 1))
+      return AXP_UI_BAD_ARGUMENT;
+    if (count == AXP_UI_MAX_FIELDS) return AXP_UI_QUOTA;
+    for (uint32_t i = 0; i < count; ++i) {
+      const int64_t gap = n->action - actions[i];
+      if (gap > -AXP_FIELD_ACTIONS && gap < AXP_FIELD_ACTIONS)
+        return AXP_UI_BAD_ARGUMENT;
+    }
+    actions[count++] = n->action;
+  }
+  return AXP_UI_OK;
 }
 
 /* Treat both trees and the wire byte span as disjoint address ranges.
@@ -248,9 +319,7 @@ axp_ui_result axp_wire_validate(const axp_wire_tree *before, const uint8_t *data
         if (op.text_len > AXP_UI_MAX_TEXT_BYTES) return AXP_UI_QUOTA;
         if (op.text_len != 0 && !has_text(op.kind)) return AXP_UI_BAD_ARGUMENT;
         if (!axp_wire_valid_text(op.text, op.text_len)) return AXP_UI_BAD_ARGUMENT;
-        if (op.kind == AXP_NODE_SLIDER &&
-            !axp_wire_parse_slider(op.text, op.text_len, &n->slider))
-          return AXP_UI_BAD_ARGUMENT;
+        if (!accept_text(n, op.kind, &op)) return AXP_UI_BAD_ARGUMENT;
         n->live = 1;
         n->kind = op.kind;
         n->parent = op.parent;
@@ -264,12 +333,12 @@ axp_ui_result axp_wire_validate(const axp_wire_tree *before, const uint8_t *data
         if (!n->live || !has_text(n->kind)) return AXP_UI_BAD_ARGUMENT;
         if (op.text_len > AXP_UI_MAX_TEXT_BYTES) return AXP_UI_QUOTA;
         if (!axp_wire_valid_text(op.text, op.text_len)) return AXP_UI_BAD_ARGUMENT;
-        if (n->kind == AXP_NODE_SLIDER &&
-            !axp_wire_parse_slider(op.text, op.text_len, &n->slider))
-          return AXP_UI_BAD_ARGUMENT;
+        if (!accept_text(n, n->kind, &op)) return AXP_UI_BAD_ARGUMENT;
         break;
       case AXP_WIRE_SET_ACTION:
-        if (!n->live || !is_interactive(n->kind)) return AXP_UI_BAD_ARGUMENT;
+        /* Another action would be another field: it must be a new node. */
+        if (!n->live || !is_interactive(n->kind) || n->kind == AXP_NODE_FIELD)
+          return AXP_UI_BAD_ARGUMENT;
         n->action = op.action;
         break;
       case AXP_WIRE_REMOVE:
@@ -292,6 +361,8 @@ axp_ui_result axp_wire_validate(const axp_wire_tree *before, const uint8_t *data
     if (n->live && n->kind == AXP_NODE_SLIDER && !valid_slider_action(n))
       return AXP_UI_BAD_ARGUMENT;
   }
+  const axp_ui_result fields = check_fields(&staged);
+  if (fields != AXP_UI_OK) return fields;
   memcpy(t, &staged, sizeof(*t));
   return AXP_UI_OK;
 }
