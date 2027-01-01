@@ -769,6 +769,13 @@ axp_ui_result axp_app_press_slider(axp_app *a, axp_ui_handle_v1 token, int64_t v
   const event_input in = {.kind = EVENT_PICK, .value = value};
   return app_press(a, token, &in);
 }
+int64_t axp_app_field(axp_app *a, axp_ui_handle_v1 token) {
+  if (!a) return 0;
+  axp_mutex_lock(&a->queue_mu);
+  const uint32_t id = find_press_token(a, from_ui(token));
+  axp_mutex_unlock(&a->queue_mu);
+  return a->retained[id].field_action; /* 0 for id 0, which is unused */
+}
 axp_ui_result axp_app_edit(axp_app *a, axp_ui_handle_v1 token, int64_t revision,
                            const char *text, size_t len) {
   if (!a || len > AXP_UI_MAX_FIELD_BYTES || !axp_wire_valid_line((const uint8_t *)text, len))

@@ -897,6 +897,8 @@ static void test_guest_replaces_field_text(void) {
 static void test_rebuilt_field_keeps_what_was_typed(void) {
   rec r; axp_app *a = start_form(&r);
   const axp_ui_handle_v1 old = r.nodes[2].token;
+  const int64_t field = axp_app_field(a, old);
+  assert(field != 0);
   assert(type(a, &r, 2, 0, "abc") == AXP_UI_QUEUED);
   assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED);
   assert(type(a, &r, 2, 0, "abcd") == AXP_UI_QUEUED);
@@ -906,6 +908,9 @@ static void test_rebuilt_field_keeps_what_was_typed(void) {
   assert(!strcmp(r.nodes[4].text, "Hi abcd!"));
   assert(axp_app_stale_presses(a) == 1); /* only the button press was lost */
   assert(axp_app_edit(a, old, 0, "z", 1) == AXP_UI_STALE);
+  /* An adapter can tell that the new widget is the same field. */
+  assert(axp_app_field(a, r.nodes[3].token) == field && axp_app_field(a, old) == 0);
+  assert(axp_app_field(a, r.nodes[6].token) == 0 && axp_app_field(NULL, old) == 0);
 
   /* Off screen the text stays, and labels can still show it. */
   assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);

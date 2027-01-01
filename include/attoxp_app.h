@@ -124,6 +124,11 @@ axp_ui_result axp_app_press_slider(axp_app *app, axp_ui_handle_v1 token, int64_t
  * AXP_UI_MAX_FIELD_BYTES. */
 axp_ui_result axp_app_edit(axp_app *app, axp_ui_handle_v1 token, int64_t revision,
                            const char *text, size_t len);
+/* UI thread, also from create_node. A number that names the token's field and stays
+ * the same when its node is rebuilt, or 0 if the token is not a live field's. An
+ * adapter uses it to keep the same native widget, and so the cursor, the keyboard
+ * and unfinished input, when a commit removes a field and creates it again. */
+int64_t axp_app_field(axp_app *app, axp_ui_handle_v1 token);
 axp_ui_result axp_app_drain(axp_app *app);
 /* Applies an externally encoded batch. Needs the host's app pointer: the bare
  * axp_ui_submit_v1 has no trusted caller context and stays fail-closed in atto-xp-abi. */
