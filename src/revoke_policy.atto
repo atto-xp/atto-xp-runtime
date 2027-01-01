@@ -11,7 +11,11 @@ define module revoke_policy as
   pub fnc self_check(): bool {
     return may_access(true,true,true,true) &&
       !may_access(false,true,true,true) &&
+      !may_access(true,false,true,true) &&
+      !may_access(true,true,false,true) &&
+      !may_access(true,true,true,false) &&
       may_settle(true,true) &&
-      !may_settle(false,true);
+      !may_settle(false,true) &&
+      !may_settle(true,false);
   }
 end

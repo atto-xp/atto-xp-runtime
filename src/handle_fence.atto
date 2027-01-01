@@ -34,8 +34,19 @@ define module handle_fence as
       !owns_live_handle(1,1,2,9,3,3,4,4,true) &&
       !owns_live_handle(1,1,2,2,3,3,4,3,true) &&
       !owns_live_handle(1,1,2,2,3,3,4,4,false) &&
+      !owns_live_handle(1,9,2,2,3,3,4,4,true) &&
+      !owns_live_handle(1,1,2,2,3,9,4,4,true) &&
+      !owns_live_handle(0,0,2,2,3,3,4,4,true) &&
+      !owns_live_handle(1,1,0,0,3,3,4,4,true) &&
+      !owns_live_handle(1,1,2,2,0,0,4,4,true) &&
+      !owns_live_handle(1,1,2,2,3,3,0,0,true) &&
       may_retire(true,0,0) && !may_retire(true,1,0) &&
+      !may_retire(false,0,0) && !may_retire(true,0,1) &&
       may_commit(true,true,true,9,9) &&
-      !may_commit(true,false,true,9,9);
+      !may_commit(true,false,true,9,9) &&
+      !may_commit(false,true,true,9,9) &&
+      !may_commit(true,true,false,9,9) &&
+      !may_commit(true,true,true,8,9) &&
+      !may_commit(true,true,true,-1,-1);
   }
 end

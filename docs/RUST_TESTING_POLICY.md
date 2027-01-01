@@ -29,3 +29,19 @@ evidence; zero-step GitHub Actions is NOT_EXECUTED.
 
 The atto-xp/.github policy repo is private and not automatically inherited
 by repositories, so this local CI workflow explicitly enforces the rule.
+
+## Running the reference rules
+
+`tools/atto_self_check.rs` runs the `self_check()` of every `src/*.atto` module in CI.
+It also takes each clause and each `if` out of each rule in turn, and `self_check()`
+must then fail. When you add one to a rule, add a case where only that one decides.
+Every rule must be called.
+
+    rustc --edition=2021 -D warnings --test tools/atto_self_check.rs -o /tmp/atto_self_check_tests
+    /tmp/atto_self_check_tests
+    rustc --edition=2021 -D warnings tools/atto_self_check.rs -o /tmp/atto_self_check
+    /tmp/atto_self_check --all
+
+It is a small evaluator written for these rules, because CI has no AttoLang compiler.
+It rejects syntax it does not know. It does not show that the C runtime follows the
+rules; the C tests cover the runtime.
