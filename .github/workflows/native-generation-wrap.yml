@@ -45,7 +45,7 @@ jobs:
           mkdir -p .build/mutated/native .build/mutated/tests .build/mutated/include
           cp native/attoxp_app.c .build/mutated/native/attoxp_app.c
           cp tests/generation_exhaustion_test.c .build/mutated/tests/
-          cp include/*.h .build/mutated/include/
+          cp -R include/. .build/mutated/include/
           rustc --edition=2021 -D warnings --test tools/negative_mutants.rs -o .build/generation_mutation_tests
           .build/generation_mutation_tests
           rustc --edition=2021 -D warnings tools/negative_mutants.rs -o .build/generation_mutator

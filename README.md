@@ -13,6 +13,16 @@ Handle tables with app/scene/owner/generation fences; bounded asynchronous event
 
 `src/handle_fence.atto` — Pure reference predicates for handle ownership, stale generations, outstanding pins and scene commits.
 
+## Rules compiled from Atto
+
+The files in `rules/` run in every app. `attoc-c` compiles them to the C in `include/atto/`, which `native/attoxp_app.c` includes.
+
+- `rules/slider_rule.atto`: may a slider with this range report this value?
+
+Do not edit `include/atto/` by hand. Change the `.atto` file, then run `scripts/atto_rules.sh write`. CI runs `scripts/atto_rules.sh check` with the compilers built from pinned commits.
+
+A rule cannot do arithmetic for now. Arithmetic in Atto is checked, and a failed check ends the whole process, so it needs a panic handler that the runtime does not have yet.
+
 ## First acceptance milestone
 
 Implement a native handle table with ASan/UBSan/TSan, adversarial ABA and callback-after-dispose tests. Actors must never send native pointers or callable payloads.

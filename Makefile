@@ -20,6 +20,8 @@ test:
 	.build/actor_revoke_race_test
 	$(CC) $(CFLAGS) -UNDEBUG -pthread native/attoxp_handle_table.c tests/nonce_retirement_test.c -o .build/nonce_retirement_test
 	.build/nonce_retirement_test
+	$(CC) $(CFLAGS) -UNDEBUG tests/slider_rule_test.c -o .build/slider_rule_test
+	.build/slider_rule_test
 	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_test.c -o .build/app_test
 	.build/app_test
 	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_cross_scene_wave55_20261105.c -o .build/app_cross_scene_wave55
