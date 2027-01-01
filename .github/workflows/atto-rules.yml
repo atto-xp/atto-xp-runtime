@@ -1,0 +1,61 @@
+name: AttoXP runtime rules compiled from Atto
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  compiled-rules:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # pinned v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact checked-out Git SHA
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned
+        with:
+          toolchain: stable
+      - name: Build the two Atto compilers at their pinned commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            local repo="$1" variable="$2" bin="$3" commit
+            commit="$(sed -n "s/^$variable=//p" scripts/atto_rules.sh)"
+            git clone -q --filter=blob:none "https://github.com/atto-lang/$repo" "$RUNNER_TEMP/$repo"
+            git -C "$RUNNER_TEMP/$repo" checkout -q --detach "$commit"
+            cargo build --locked --bin "$bin" --manifest-path "$RUNNER_TEMP/$repo/Cargo.toml"
+          }
+          build atto-source.c ATTOC_C_COMMIT attoc-c
+          build atto-source.rs ATTOC_COMMIT attoc
+      - name: The checked-in C is what the compilers make from rules/*.atto
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ATTOC_C_SOURCE="$RUNNER_TEMP/atto-source.c" ATTOC_SOURCE="$RUNNER_TEMP/atto-source.rs"
+          scripts/atto_rules.sh check
+          cp include/atto/slider_rule.c "$RUNNER_TEMP/saved.c"
+          sed -i 's/(v0 <= v2)/(v0 < v2)/' include/atto/slider_rule.c
+          ! cmp -s include/atto/slider_rule.c "$RUNNER_TEMP/saved.c"
+          if scripts/atto_rules.sh check; then
+            echo 'An edited generated file was not noticed' >&2
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/saved.c" include/atto/slider_rule.c
+      - name: Compare the compiled rule with the C expression it replaced
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          for optimization in -O0 -O2; do
+            for compiler in gcc clang; do
+              "$compiler" -std=c11 "$optimization" -Wall -Wextra -Werror -pedantic -Wmissing-prototypes -UNDEBUG \
+                tests/slider_rule_test.c -o .build/slider_rule_test
+              .build/slider_rule_test
+            done
+          done

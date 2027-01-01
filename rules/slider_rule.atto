@@ -1,0 +1,7 @@
+// The slider rule that the C runtime runs. attoc-c compiles this file to
+// include/atto/slider_rule.c. After an edit, run scripts/atto_rules.sh write.
+
+// May a slider with this range report this value?
+pub fnc accepts(int value, int min, int max): bool {
+  return value >= min && value <= max;
+}
