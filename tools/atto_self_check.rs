@@ -1,8 +1,10 @@
 //! Runs the `self_check()` of every reference rule in `src/*.atto`.
 //! For each module it requires that:
-//! 1. `self_check()` returns true;
-//! 2. it fails when any one clause is taken out of a rule, so that it notices a
-//!    rule that became weaker. A clause is an operand of `&&` or `||`.
+//! 1. every name and type is right, also in code that does not run;
+//! 2. `self_check()` returns true and calls every rule;
+//! 3. it fails when any one clause is taken out of a rule, so that it notices a
+//!    rule that became weaker. A clause is an operand of `&&` or `||`, or a whole
+//!    `if`. Stopping with an error, such as an overflow, counts as failing.
 //!
 //! Evidence class: a reference evaluator for a small part of AttoLang, not the
 //! compiler. It knows `define module`, `fnc`, `int`, `bool`, `if`, `return`, calls and
@@ -12,7 +14,7 @@
 //!
 //! rustc --edition=2021 --test tools/atto_self_check.rs -o self_check_tests
 //! rustc --edition=2021 tools/atto_self_check.rs -o self_check && ./self_check --all
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -280,42 +282,95 @@ fn parse(text: &str) -> Result<Module> {
     Parser { tokens: tokens(text)?, at: 0, nesting: 0 }.module()
 }
 
+/* ---- Names and types ---- */
+
+fn check_types(module: &Module) -> Result<()> {
+    for (name, function) in module {
+        check_body(module, function, &function.body).map_err(|e| format!("{name}: {e}"))?;
+        if !matches!(function.body.last(), Some(Statement::Return(_))) {
+            return Err(format!("{name} does not end with a return"));
+        }
+    }
+    Ok(())
+}
+
+fn check_body(module: &Module, function: &Function, body: &[Statement]) -> Result<()> {
+    body.iter().try_for_each(|statement| match statement {
+        Statement::Return(value) => require(module, function, value, &function.result),
+        Statement::If(condition, inner) => {
+            require(module, function, condition, "bool")?;
+            check_body(module, function, inner)
+        }
+    })
+}
+
+fn require(module: &Module, function: &Function, expr: &Expr, kind: &str) -> Result<()> {
+    let found = type_of(module, function, expr)?;
+    if found == kind { Ok(()) } else { Err(format!("{expr} has type {found} and not {kind}")) }
+}
+
+fn type_of<'a>(module: &'a Module, function: &'a Function, expr: &Expr) -> Result<&'a str> {
+    let require = |e: &Expr, kind: &str| require(module, function, e, kind);
+    Ok(match expr {
+        Expr::Literal(Value::Int(_)) => "int",
+        Expr::Literal(Value::Bool(_)) => "bool",
+        Expr::Name(name) => match function.parameters.iter().find(|(_, other)| other == name) {
+            Some((kind, _)) => kind,
+            None => return Err(format!("{name} is not defined")),
+        },
+        Expr::Unary(operator, e) => {
+            let kind = if *operator == "!" { "bool" } else { "int" };
+            require(e, kind)?;
+            kind
+        }
+        Expr::Binary(operator, l, r) => {
+            let operands = match *operator {
+                "&&" | "||" => "bool",
+                "==" | "!=" => type_of(module, function, l)?,
+                _ => "int",
+            };
+            require(l, operands)?;
+            require(r, operands)?;
+            if matches!(*operator, "+" | "-" | "*") { "int" } else { "bool" }
+        }
+        Expr::Call(name, arguments) => {
+            let called = module.get(name).ok_or_else(|| format!("{name} is not defined"))?;
+            if called.parameters.len() != arguments.len() {
+                return Err(format!("{expr} has the wrong number of arguments"));
+            }
+            called.parameters.iter().zip(arguments).try_for_each(|((kind, _), e)| require(e, kind))?;
+            &called.result
+        }
+    })
+}
+
 /* ---- Running ---- */
 
 struct Run<'a> {
     module: &'a Module,
+    called: BTreeSet<&'a str>,
     calls: usize,
     depth: usize,
 }
 
 type Scope<'a> = BTreeMap<&'a str, Value>;
 
-fn has_type(value: Value, kind: &str) -> bool {
-    matches!((value, kind), (Value::Int(_), "int") | (Value::Bool(_), "bool"))
-}
-
+/// Runs a module that passed `check_types`.
 impl<'a> Run<'a> {
     fn call(&mut self, name: &str, arguments: &[Value]) -> Result<Value> {
-        let function = self.module.get(name).ok_or_else(|| format!("{name} is not defined"))?;
+        let (name, function) =
+            self.module.get_key_value(name).ok_or_else(|| format!("{name} is not defined"))?;
+        self.called.insert(name);
         self.calls += 1;
         if self.calls > MAX_CALLS || self.depth >= MAX_NESTING {
             return Err(format!("{name} makes too many calls"));
-        }
-        let fits = function.parameters.len() == arguments.len()
-            && function.parameters.iter().zip(arguments).all(|((kind, _), v)| has_type(*v, kind));
-        if !fits {
-            return Err(format!("{name} is called with the wrong arguments"));
         }
         let names = function.parameters.iter().map(|(_, name)| name.as_str());
         let scope: Scope = names.zip(arguments.iter().copied()).collect();
         self.depth += 1;
         let value = self.body(&function.body, &scope)?;
         self.depth -= 1;
-        match value {
-            Some(value) if has_type(value, &function.result) => Ok(value),
-            Some(_) => Err(format!("{name} returns the wrong type")),
-            None => Err(format!("{name} ends without a return")),
-        }
+        value.ok_or_else(|| format!("{name} ends without a return"))
     }
 
     fn body(&mut self, body: &[Statement], scope: &Scope) -> Result<Option<Value>> {
@@ -375,8 +430,11 @@ impl<'a> Run<'a> {
     }
 }
 
-fn self_check(module: &Module) -> Result<bool> {
-    Ok(Run { module, calls: 0, depth: 0 }.call("self_check", &[])? == Value::Bool(true))
+/// The result, and the names of every function that ran.
+fn self_check(module: &Module) -> Result<(bool, BTreeSet<&str>)> {
+    let mut run = Run { module, called: BTreeSet::new(), calls: 0, depth: 0 };
+    let passed = run.call("self_check", &[])? == Value::Bool(true);
+    Ok((passed, run.called))
 }
 
 /* ---- Taking clauses out ---- */
@@ -413,6 +471,12 @@ fn take_clause_in(body: &mut [Statement], skip: &mut usize) -> Option<String> {
     body.iter_mut().find_map(|statement| match statement {
         Statement::Return(value) => take_clause(value, skip),
         Statement::If(condition, inner) => {
+            if *skip == 0 {
+                let guard = format!("if {condition}");
+                *condition = Expr::Literal(Value::Bool(false));
+                return Some(guard);
+            }
+            *skip -= 1;
             take_clause(condition, skip).or_else(|| take_clause_in(inner, skip))
         }
     })
@@ -421,13 +485,15 @@ fn take_clause_in(body: &mut [Statement], skip: &mut usize) -> Option<String> {
 /// How many clauses the rules have, or what is wrong.
 fn check_module(text: &str) -> std::result::Result<usize, Vec<String>> {
     let module = parse(text).map_err(|e| vec![e])?;
-    match self_check(&module) {
-        Ok(true) => {}
-        Ok(false) => return Err(vec!["self_check() is false".into()]),
-        Err(e) => return Err(vec![e]),
+    check_types(&module).map_err(|e| vec![e])?;
+    let (passed, called) = self_check(&module).map_err(|e| vec![e])?;
+    if !passed {
+        return Err(vec!["self_check() is false".into()]);
     }
     let mut clauses = 0;
-    let mut problems = Vec::new();
+    let uncalled = module.keys().filter(|name| !called.contains(name.as_str()));
+    let mut problems: Vec<String> =
+        uncalled.map(|name| format!("self_check() never calls {name}")).collect();
     for name in module.keys().filter(|name| *name != "self_check") {
         for index in 0.. {
             let mut weaker = module.clone();
@@ -436,7 +502,7 @@ fn check_module(text: &str) -> std::result::Result<usize, Vec<String>> {
                 break;
             };
             clauses += 1;
-            if self_check(&weaker) == Ok(true) {
+            if self_check(&weaker).is_ok_and(|(passed, _)| passed) {
                 problems.push(format!("self_check() still passes when {name} loses {clause}"));
             }
         }
@@ -507,7 +573,7 @@ mod tests {
     }
 
     fn is_true(expression: &str) -> bool {
-        self_check(&parse(&with_check("", expression)).unwrap()).unwrap()
+        self_check(&parse(&with_check("", expression)).unwrap()).unwrap().0
     }
 
     fn denies(text: &str, why: &str) {
@@ -545,7 +611,7 @@ mod tests {
         let module = parse(&with_check(rules, "true")).unwrap();
         let taken = |index| take_clause_in(&mut module["f"].body.clone(), &mut { index });
         let all: Vec<String> = (0..).map_while(taken).collect();
-        assert_eq!(all, ["a", "(b || c)", "b", "c", "b", "c"]);
+        assert_eq!(all, ["if (a && (b || c))", "a", "(b || c)", "b", "c", "if (b && c)", "b", "c"]);
     }
 
     #[test]
@@ -569,7 +635,26 @@ mod tests {
     fn both_forms_of_if_return_early() {
         let rules = "fnc sign(int n): int { if n < 0; then return -1; fi if (n == 0) { return 0; } fi return 1; }";
         let text = with_check(rules, "sign(-5) == -1 && sign(0) == 0 && sign(5) == 1");
-        assert_eq!(check_module(&text), Ok(0));
+        assert_eq!(check_module(&text), Ok(2));
+        denies(&with_check(rules, "sign(5) == 1 && sign(0) == 0"), "sign loses if (n < 0)");
+    }
+
+    #[test]
+    fn denies_a_rule_that_is_never_called() {
+        let rules = format!("{GATE}\nfnc same(int n): int {{ return n; }}");
+        let check = "gate(true, 0) && !gate(false, 0) && !gate(true, 1)";
+        denies(&with_check(&rules, check), "self_check() never calls same");
+        denies(&with_check(&rules, &format!("{check} || same(1) == 1")), "never calls same");
+        assert!(check_module(&with_check(&rules, &format!("{check} && same(1) == 1"))).is_ok());
+    }
+
+    #[test]
+    fn checks_code_that_does_not_run() {
+        denies(&with_check("", "true || missing()"), "self_check: missing is not defined");
+        let rules = "fnc f(int a): bool { if a < 0; then return missing(b); fi return true; }";
+        denies(&with_check(rules, "f(1)"), "f: missing is not defined");
+        let rules = "fnc f(int a): bool { if a < 0; then return a; fi return true; }";
+        denies(&with_check(rules, "f(1)"), "f: a has type int and not bool");
     }
 
     #[test]
@@ -577,11 +662,13 @@ mod tests {
         for (expression, why) in [
             ("missing()", "missing is not defined"),
             ("x", "x is not defined"),
-            ("1", "wrong type"),
-            ("1 && true", "1 is not a bool"),
-            ("true + 1 == 2", "operands of the wrong type"),
-            ("gate(true)", "wrong arguments"),
-            ("gate(1, true)", "wrong arguments"),
+            ("1", "1 has type int and not bool"),
+            ("1 && true", "1 has type int and not bool"),
+            ("true + 1 == 2", "true has type bool and not int"),
+            ("true == 1", "1 has type int and not bool"),
+            ("-true == 1", "true has type bool and not int"),
+            ("gate(true)", "wrong number of arguments"),
+            ("gate(1, true)", "1 has type int and not bool"),
             ("9223372036854775807 + 1 > 0", "overflows"),
             ("9223372036854775808 > 0", "expected a 64-bit number"),
             ("self_check()", "too many calls"),
@@ -612,6 +699,6 @@ mod tests {
     #[test]
     fn denies_a_path_without_a_return() {
         let rules = "fnc f(bool a): bool { if a; then return true; fi }";
-        denies(&with_check(rules, "f(true) && !f(false)"), "f ends without a return");
+        denies(&with_check(rules, "f(true) && !f(false)"), "f does not end with a return");
     }
 }
