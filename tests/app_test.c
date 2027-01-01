@@ -181,6 +181,22 @@ static void test_stale_and_forged_tokens(void) {
   finish(a);
 }
 
+/* As when an Android screen starts again: the next app often gets the closed one's address,
+ * and a late press from the old screen still has the old token. */
+static void test_closed_apps_token_is_stale_in_the_next_app(void) {
+  axp_ui_handle_v1 old = {0, 0, 0};
+  for (int i = 0; i < 50; ++i) {
+    rec r; axp_app *a = make(&r, &GOOD);
+    assert(axp_app_start(a) == AXP_UI_OK);
+    if (i > 0) assert(axp_app_press(a, old) == AXP_UI_STALE);
+    assert(axp_app_pending_events(a) == 0);
+    old = r.nodes[3].token;
+    assert(axp_app_press(a, old) == AXP_UI_QUEUED);
+    assert(axp_app_drain(a) == AXP_UI_OK && axp_app_state(a) == 1);
+    finish(a);
+  }
+}
+
 static void test_wrong_thread(void) {
   rec r; axp_app *a = make(&r, &GOOD);
   r.on_ui = 0;
@@ -1156,6 +1172,7 @@ int main(void) {
   test_happy_path();
   test_trace_is_deterministic_despite_random_tokens();
   test_stale_and_forged_tokens();
+  test_closed_apps_token_is_stale_in_the_next_app();
   test_wrong_thread();
   test_abi_negotiation();
   test_hostile_guests();

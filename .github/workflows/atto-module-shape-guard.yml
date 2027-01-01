@@ -32,3 +32,15 @@ jobs:
           set -euo pipefail
           rustc --edition=2021 -D warnings tools/atto_module_shape_guard.rs -o "$RUNNER_TEMP/atto_module_shape_guard"
           "$RUNNER_TEMP/atto_module_shape_guard" --all
+      - name: Self-check runner unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 -D warnings --test tools/atto_self_check.rs -o "$RUNNER_TEMP/atto_self_check_tests"
+          "$RUNNER_TEMP/atto_self_check_tests"
+      - name: Run every src/*.atto self_check, also with each clause taken out
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 -D warnings tools/atto_self_check.rs -o "$RUNNER_TEMP/atto_self_check"
+          "$RUNNER_TEMP/atto_self_check" --all

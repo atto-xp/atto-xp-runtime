@@ -27,8 +27,11 @@ define module nonce_monotonicity as
       !nonce_issueable(false, false, 4, 5) &&
       !nonce_issueable(true, false, 5, 4) &&
       !nonce_issueable(true, false, -1, 5) &&
+      !nonce_issueable(true, true, 5, -1) &&
       stale_after_wrap(true, 6, 7) &&
       !stale_after_wrap(false, 6, 7) &&
-      !stale_after_wrap(true, 7, 7);
+      !stale_after_wrap(true, 7, 7) &&
+      !stale_after_wrap(true, 0, 7) &&
+      !stale_after_wrap(true, 6, 0);
   }
 end
