@@ -1,5 +1,5 @@
-//! Runs the `self_check()` of every reference rule in `src` and `formal`. Files that have
-//! none are listed. The same file is in every AttoXP repository.
+//! Runs the `self_check()` of every `.atto` file in `src` and `formal`. The same tool is in
+//! every AttoXP repository.
 //! For each module it requires that:
 //! 1. every name and type is right, also in code that does not run;
 //! 2. `self_check()` returns true and calls every rule;
@@ -9,8 +9,8 @@
 //!
 //! Evidence class: a reference evaluator for a small part of AttoLang, not the
 //! compiler. It knows `define module`, `fnc`, `int`, `bool`, `if`, `return`, calls and
-//! operators. Anything else is an error, unless the file is named with `--except`, and an
-//! exception that is no longer needed is an error too. Integers are 64 bits wide
+//! operators. Anything else is an error, and so is a file without a `self_check()`, unless
+//! the file is named with `--except`. An exception that is not needed is an error. Integers are 64 bits wide
 //! and an overflow is an error. A result here says nothing about the C runtime, which
 //! does not use these rules.
 //!
@@ -542,18 +542,16 @@ fn check_all(files: &[(String, String)], except: &[String]) -> Checked<Vec<Strin
     for path in except.iter().filter(|e| !files.iter().any(|(path, _)| path == *e)) {
         problems.push(format!("{path}: is excepted but is not a tracked source"));
     }
-    let (mut checked, mut without) = (0, 0);
+    let mut checked = 0;
     for (path, text) in files {
-        let has_check = text.contains("fnc self_check(");
         if except.contains(path) {
-            if has_check && parse(text).is_err() {
-                report.push(format!("{path}: EXCEPTED, not run"));
-            } else {
-                problems.push(format!("{path}: does not need its exception"));
+            match parse(text) {
+                Ok(module) if module.contains_key("self_check") => {
+                    problems.push(format!("{path}: does not need its exception"));
+                }
+                Ok(_) => report.push(format!("{path}: EXCEPTED, has no self_check")),
+                Err(why) => report.push(format!("{path}: EXCEPTED, cannot be read: {why}")),
             }
-        } else if !has_check {
-            without += 1;
-            report.push(format!("{path}: has no self_check"));
         } else {
             match check_module(text) {
                 Ok(clauses) => {
@@ -571,7 +569,7 @@ fn check_all(files: &[(String, String)], except: &[String]) -> Checked<Vec<Strin
         return Err(problems);
     }
     report.push(format!(
-        "ATTOXP_ATTO_SELF_CHECK_PASS modules={checked} without_self_check={without} excepted={}",
+        "ATTOXP_ATTO_SELF_CHECK_PASS modules={checked} excepted={}",
         except.len()
     ));
     Ok(report)
@@ -673,11 +671,22 @@ mod tests {
     fn lists_what_it_does_not_run() {
         let good = with_check("", "true");
         let odd = with_check("fnc f(): String { return 1; }", "true");
-        let files = [("a", good.as_str()), ("b", "pub fnc x(): int { return 1; }"), ("c", odd.as_str())];
-        let report = all(&files, &["c"]).unwrap().join("\n");
-        assert!(report.contains("b: has no self_check") && report.contains("c: EXCEPTED"), "{report}");
-        assert!(report.ends_with("PASS modules=1 without_self_check=1 excepted=1"), "{report}");
-        assert!(all(&files, &[]).unwrap_err()[0].starts_with("c: line 3: expected int or bool"));
+        let none = "define module m as\npub fnc x(): int { return 1; }\nend\n";
+        let files = [("a", good.as_str()), ("b", none), ("c", odd.as_str())];
+        let report = all(&files, &["b", "c"]).unwrap().join("\n");
+        assert!(report.contains("b: EXCEPTED, has no self_check"), "{report}");
+        assert!(report.contains("c: EXCEPTED, cannot be read: line 3"), "{report}");
+        assert!(report.ends_with("PASS modules=1 excepted=2"), "{report}");
+    }
+
+    #[test]
+    fn denies_a_file_without_a_self_check() {
+        let good = with_check("", "true");
+        let renamed = good.replace("self_check", "self_checks");
+        let spaced = with_check("", "false").replace("self_check()", "self_check ()");
+        let files = [("a", good.as_str()), ("b", renamed.as_str()), ("c", spaced.as_str())];
+        assert_eq!(all(&files, &[]).unwrap_err(), ["b: self_check is not defined", "c: self_check() is false"]);
+        assert_eq!(all(&[("a", "pub fnc x(): int { return 1; }")], &[]).unwrap_err().len(), 2);
     }
 
     #[test]
