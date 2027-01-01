@@ -17,13 +17,14 @@ typedef enum axp_smoke_op {
   AXP_SMOKE_END = 0,
   AXP_SMOKE_EXPECT = 1,
   AXP_SMOKE_PRESS = 2,
-  AXP_SMOKE_PICK = 3 /* move a slider to the integer in `text` */
+  AXP_SMOKE_PICK = 3, /* move a slider to the integer in `text` */
+  AXP_SMOKE_TYPE = 4  /* replace a field's text with `text`; PRESS a field for Enter */
 } axp_smoke_op;
 
 typedef struct axp_smoke_step {
   axp_smoke_op op;
   uint32_t node;
-  const char *text; /* EXPECT and PICK */
+  const char *text; /* EXPECT, PICK and TYPE */
 } axp_smoke_step;
 
 typedef struct axp_smoke_script {
@@ -47,6 +48,8 @@ typedef struct axp_smoke_driver {
   int (*ready)(void *ctx);
   /* Optional. Move the native slider to `value` as if the user had let go there. */
   int (*pick)(void *ctx, uint32_t node, int64_t value);
+  /* Optional. Replace the native field's text through its own editing path. */
+  int (*type)(void *ctx, uint32_t node, const char *text);
 } axp_smoke_driver;
 
 typedef enum axp_smoke_status { AXP_SMOKE_RUNNING = 0, AXP_SMOKE_PASS = 1, AXP_SMOKE_FAIL = 2 } axp_smoke_status;

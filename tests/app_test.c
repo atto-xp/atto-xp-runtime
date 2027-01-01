@@ -55,7 +55,8 @@ static axp_ui_result rec_create(void *c, uint32_t id, uint32_t kind, uint32_t pa
   rec_node *n = &r->nodes[id];
   n->live = 1; n->kind = kind; n->parent = parent;
   strcpy(n->text, text);
-  assert((token != NULL) == (kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH || kind == AXP_NODE_SLIDER));
+  assert((token != NULL) == (kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH ||
+                              kind == AXP_NODE_SLIDER || kind == AXP_NODE_FIELD));
   if (token) n->token = *token;
   return AXP_UI_OK;
 }
@@ -221,7 +222,7 @@ static int64_t h_count_neg(int64_t s) { (void)s; return -1; }
 static int64_t h_count_huge(int64_t s) { (void)s; return INT64_MAX; }
 static int64_t h_count_over(int64_t s) { (void)s; return AXP_UI_MAX_NODES + 1; }
 static int64_t h_kind_bad(int64_t s, int64_t n) { (void)s; (void)n; return 99; }
-static int64_t h_kind_above(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : AXP_NODE_SLIDER + 1; }
+static int64_t h_kind_above(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : AXP_NODE_FIELD + 1; }
 static int64_t h_parent_self(int64_t s, int64_t n) { (void)s; return n; }
 static int64_t h_parent_forward(int64_t s, int64_t n) { (void)s; return n == 0 ? -1 : n + 1; }
 static int64_t h_parent_neg(int64_t s, int64_t n) { (void)s; return n == 0 ? -1 : -5; }
@@ -728,7 +729,7 @@ static void test_smoke_waits_for_visibility(void) {
   rec r; axp_app *a = make(&r, &GOOD);
   assert(axp_app_start(a) == AXP_UI_OK);
   const axp_smoke_script script = {"t", steps, 1, axp_app_trace(a)};
-  axp_smoke_driver d = {NULL, no_press, count_read, fake_ready, NULL};
+  axp_smoke_driver d = {NULL, no_press, count_read, fake_ready, NULL, NULL};
   axp_smoke smoke;
 
   /* Becomes visible on the fourth tick: nothing is read before that. */
@@ -758,6 +759,399 @@ static void test_smoke_waits_for_visibility(void) {
   finish(a);
 }
 
+/* ---- text fields ----
+ * column[field (action 1000), text "Hi <field>!", text "len=<n> enters=<n>",
+ *        button "clear" (1), button "hide" (2), button "nothing" (3)]
+ * At three bytes an empty text appears before the field, which rebuilds every
+ * node after it. "hide" swaps the field for a text. */
+typedef struct form { int len, revision, hidden, enters; } form;
+static form form_of(int64_t s) {
+  return (form){(int)(s & 1023), (int)(s >> 10 & 1023), (int)(s >> 20 & 1), (int)(s >> 21)};
+}
+static int64_t form_state(form f) {
+  return (int64_t)f.enters << 21 | (int64_t)f.hidden << 20 | (int64_t)f.revision << 10 | f.len;
+}
+static int64_t field_actions[2048];
+static int field_action_count;
+static int64_t f_update(int64_t s, int64_t action) {
+  form f = form_of(s);
+  field_actions[field_action_count++ % 2048] = action;
+  if (action == 1) { f.revision++; f.len = 0; }
+  else if (action == 2) f.hidden = !f.hidden;
+  else if (action == 1000 + AXP_FIELD_START) f.len = 0;
+  else if (action == 1000 + AXP_FIELD_ENTER) f.enters++;
+  else if (action > 1000 && action < 1000 + AXP_FIELD_END) f.len++;
+  return form_state(f);
+}
+/* Maps a view index to the roles listed above; -1 is the extra text. */
+static int64_t f_role(int64_t s, int64_t n) {
+  if (form_of(s).len < 3 || n == 0) return n;
+  return n == 1 ? -1 : n - 1;
+}
+static int64_t f_count(int64_t s) { return form_of(s).len < 3 ? 7 : 8; }
+static int64_t f_kind(int64_t s, int64_t n) {
+  const int64_t role = f_role(s, n);
+  if (role == 0) return AXP_NODE_COLUMN;
+  if (role == 1) return form_of(s).hidden ? AXP_NODE_TEXT : AXP_NODE_FIELD;
+  return role < 4 ? AXP_NODE_TEXT : AXP_NODE_BUTTON;
+}
+static int64_t f_action(int64_t s, int64_t n) {
+  const int64_t role = f_role(s, n);
+  return role == 1 && !form_of(s).hidden ? 1000 : role >= 4 ? role - 3 : 0;
+}
+static const char *f_text(int64_t s, int64_t n) {
+  static char out[64];
+  const form f = form_of(s);
+  const int64_t role = f_role(s, n);
+  if (role <= 0) return "";
+  if (role == 1 && f.hidden) return "gone";
+  if (role == 1) snprintf(out, sizeof out, "Your name\n%d\n", f.revision);
+  else if (role == 2) return "Hi \x01!"; /* 1 stands for the insert */
+  else if (role == 3) snprintf(out, sizeof out, "len=%d enters=%d", f.len, f.enters);
+  else return role == 4 ? "clear" : role == 5 ? "hide" : "nothing";
+  return out;
+}
+static int64_t f_len(int64_t s, int64_t n) { return (int64_t)strlen(f_text(s, n)); }
+static int64_t f_byte(int64_t s, int64_t n, int64_t p) {
+  const uint8_t byte = (uint8_t)f_text(s, n)[p];
+  return byte == 1 ? -1000 : byte;
+}
+static const axp_guest_v1 FORM = {g_major, g_minor, g_init, f_update, f_count, f_kind, g_parent, f_action, f_len, f_byte};
+
+static axp_ui_result type(axp_app *a, const rec *r, uint32_t id, int64_t revision, const char *text) {
+  return axp_app_edit(a, r->nodes[id].token, revision, text, strlen(text));
+}
+static axp_app *start_form(rec *r) {
+  axp_app *a = make(r, &FORM);
+  field_action_count = 0;
+  assert(axp_app_start(a) == AXP_UI_OK);
+  assert(!strcmp(r->nodes[2].text, "Your name\n0\n") && !strcmp(r->nodes[3].text, "Hi !"));
+  return a;
+}
+
+static void test_field_sends_the_whole_text(void) {
+  rec r; axp_app *a = start_form(&r);
+  assert(type(a, &r, 2, 0, "\xC3\xA9") == AXP_UI_QUEUED);
+  assert(!strcmp(r.nodes[3].text, "Hi !")); /* nothing happens until the drain */
+  const int sets = r.sets;
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  const int64_t want[] = {1000, 1001 + 0xC3, 1001 + 0xA9, 1257};
+  assert(field_action_count == 4 && !memcmp(field_actions, want, sizeof want));
+  /* One commit, and the widget the user is typing in is left alone. */
+  assert(r.commits == 2 && r.sets == sets + 2 && !strcmp(r.nodes[2].text, "Your name\n0\n"));
+  assert(!strcmp(r.nodes[3].text, "Hi \xC3\xA9!") && !strcmp(r.nodes[4].text, "len=2 enters=0"));
+
+  /* The same text again is not news. Emptying the field is. */
+  assert(type(a, &r, 2, 0, "\xC3\xA9") == AXP_UI_OK && axp_app_pending_events(a) == 0);
+  assert(axp_app_edit(a, r.nodes[2].token, 0, NULL, 0) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(field_action_count == 6 && !strcmp(r.nodes[3].text, "Hi !"));
+
+  /* Enter is a press of the field. */
+  assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(field_actions[6] == 1258 && !strcmp(r.nodes[4].text, "len=0 enters=1"));
+  assert(axp_app_press_slider(a, r.nodes[2].token, 0) == AXP_UI_BAD_ARGUMENT);
+  finish(a);
+}
+
+static void test_fast_typing_shares_one_event(void) {
+  rec r; axp_app *a = start_form(&r);
+  char text[AXP_UI_MAX_FIELD_BYTES + 1] = "";
+  for (size_t i = 0; i < AXP_UI_MAX_FIELD_BYTES; ++i) { /* far more than the queue holds */
+    strcat(text, "a");
+    assert(type(a, &r, 2, 0, text) == AXP_UI_QUEUED);
+  }
+  assert(axp_app_pending_events(a) == 1 && r.drains == 1);
+  assert(type(a, &r, 2, 0, text) == AXP_UI_OK);
+  assert(axp_app_drain(a) == AXP_UI_OK && field_action_count == 258);
+  assert(form_of(axp_app_state(a)).len == 256);
+  finish(a);
+
+  /* A press between two edits keeps all three, in order. */
+  a = start_form(&r);
+  assert(type(a, &r, 2, 0, "a") == AXP_UI_QUEUED);
+  assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED);
+  assert(type(a, &r, 2, 0, "ab") == AXP_UI_QUEUED && axp_app_pending_events(a) == 3);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  const int64_t want[] = {1000, 1001 + 'a', 1257, 3, 1000, 1001 + 'a', 1001 + 'b', 1257};
+  assert(field_action_count == 8 && !memcmp(field_actions, want, sizeof want));
+  finish(a);
+}
+
+static void test_guest_replaces_field_text(void) {
+  rec r; axp_app *a = start_form(&r);
+  assert(type(a, &r, 2, 0, "Al") == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  const int commits = r.commits;
+  assert(axp_app_press(a, r.nodes[5].token) == AXP_UI_QUEUED);
+  /* Typed after the press but before it ran: the guest's new text wins. */
+  assert(type(a, &r, 2, 0, "Ali") == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK && axp_app_stale_presses(a) == 1);
+  assert(!strcmp(r.nodes[2].text, "Your name\n1\n") && !strcmp(r.nodes[3].text, "Hi !"));
+  assert(r.commits == commits + 1); /* field and label change together */
+  assert(type(a, &r, 2, 0, "x") == AXP_UI_STALE && type(a, &r, 2, 2, "x") == AXP_UI_STALE);
+  assert(type(a, &r, 2, 1, "x") == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(!strcmp(r.nodes[3].text, "Hi x!"));
+  finish(a);
+}
+
+static void test_rebuilt_field_keeps_what_was_typed(void) {
+  rec r; axp_app *a = start_form(&r);
+  const axp_ui_handle_v1 old = r.nodes[2].token;
+  const int64_t field = axp_app_field(a, old);
+  assert(field != 0);
+  assert(type(a, &r, 2, 0, "abc") == AXP_UI_QUEUED);
+  assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED);
+  assert(type(a, &r, 2, 0, "abcd") == AXP_UI_QUEUED);
+  /* "abc" rebuilds the field as node 3 while "abcd" still waits. */
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(r.nodes[3].kind == AXP_NODE_FIELD && !strcmp(r.nodes[3].text, "Your name\n0\nabcd"));
+  assert(!strcmp(r.nodes[4].text, "Hi abcd!"));
+  assert(axp_app_stale_presses(a) == 1); /* only the button press was lost */
+  assert(axp_app_edit(a, old, 0, "z", 1) == AXP_UI_STALE);
+  /* An adapter can tell that the new widget is the same field. */
+  assert(axp_app_field(a, r.nodes[3].token) == field && axp_app_field(a, old) == 0);
+  assert(axp_app_field(a, r.nodes[6].token) == 0 && axp_app_field(NULL, old) == 0);
+
+  /* Off screen the text stays, and labels can still show it. */
+  assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(r.nodes[3].kind == AXP_NODE_TEXT && !strcmp(r.nodes[4].text, "Hi abcd!"));
+  assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(!strcmp(r.nodes[3].text, "Your name\n0\nabcd"));
+
+  /* Typing in a field that an earlier event hid is dropped. */
+  assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED);
+  assert(type(a, &r, 3, 0, "late") == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_OK && !strcmp(r.nodes[4].text, "Hi abcd!"));
+  finish(a);
+}
+
+static void test_bad_edits(void) {
+  rec r; axp_app *a = start_form(&r);
+  char longest[AXP_UI_MAX_FIELD_BYTES + 2];
+  memset(longest, 'a', sizeof longest); longest[sizeof longest - 1] = '\0';
+  const axp_ui_handle_v1 field = r.nodes[2].token;
+  assert(type(a, &r, 2, 0, longest) == AXP_UI_BAD_ARGUMENT);
+  const char *const bad[] = {"a\nb", "a\tb", "\x7F", "\xC2\x85", "\xE2\x80\xA8", "\xC3", "\xC0\x80"};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+    assert(type(a, &r, 2, 0, bad[i]) == AXP_UI_BAD_ARGUMENT);
+  assert(axp_app_edit(a, field, 0, "a\0b", 3) == AXP_UI_BAD_ARGUMENT);
+  assert(axp_app_edit(a, field, 0, NULL, 1) == AXP_UI_BAD_ARGUMENT);
+  assert(axp_app_edit(NULL, field, 0, "a", 1) == AXP_UI_BAD_ARGUMENT);
+  assert(type(a, &r, 5, 0, "a") == AXP_UI_BAD_ARGUMENT); /* a button */
+  axp_ui_handle_v1 forged = field; forged.nonce_hi ^= 1;
+  assert(axp_app_edit(a, forged, 0, "a", 1) == AXP_UI_STALE);
+  assert(axp_app_edit(a, (axp_ui_handle_v1){0, 0, 0}, 0, "a", 1) == AXP_UI_STALE);
+  r.on_ui = 0;
+  assert(type(a, &r, 2, 0, "a") == AXP_UI_WRONG_THREAD);
+  r.on_ui = 1;
+  assert(axp_app_pending_events(a) == 0 && field_action_count == 0);
+
+  /* A full queue refuses a new edit; the adapter sends it again later. */
+  while (axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED) {}
+  assert(type(a, &r, 2, 0, "a") == AXP_UI_QUOTA);
+  assert(axp_app_drain(a) == AXP_UI_OK && !strcmp(r.nodes[3].text, "Hi !"));
+  assert(type(a, &r, 2, 0, "a") == AXP_UI_QUEUED);
+  assert(axp_app_close(a) == AXP_UI_OK && type(a, &r, 2, 0, "b") == AXP_UI_CLOSED_SCENE);
+  axp_app_destroy(a);
+}
+
+/* A label next to a field, with any label bytes; values below 0 are inserts. */
+static int64_t label_bytes[600];
+static int64_t label_len, label_kind, field_kind_action, label_field_len = 5;
+static int64_t l_count(int64_t s) { (void)s; return 3; }
+static int64_t l_kind(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : n == 1 ? label_kind : AXP_NODE_FIELD; }
+static int64_t l_action(int64_t s, int64_t n) { (void)s; return n == 2 ? field_kind_action : 0; }
+static int64_t l_len(int64_t s, int64_t n) { (void)s; return n == 0 ? 0 : n == 1 ? label_len : label_field_len; }
+static int64_t l_byte(int64_t s, int64_t n, int64_t p) { (void)s; return n == 1 ? label_bytes[p] : "N\n0\nZ"[p]; }
+static int64_t l_update(int64_t s, int64_t action) { (void)action; field_kind_action = 5000; return s; }
+static const axp_guest_v1 LABEL = {g_major, g_minor, g_init, l_update, l_count, l_kind, g_parent, l_action, l_len, l_byte};
+static axp_ui_result label_fails(void) {
+  rec r; axp_app *a = make(&r, &LABEL);
+  const axp_ui_result started = axp_app_start(a);
+  assert((started == AXP_UI_OK) == (r.quarantines == 0) && r.creates == (r.quarantines ? 0 : 3));
+  finish(a);
+  return r.last_quarantine;
+}
+static void test_inserts(void) {
+  label_kind = AXP_NODE_TEXT; field_kind_action = 1000;
+  /* The field comes after the label and its first contents still show. */
+  label_len = 3; label_bytes[0] = '<'; label_bytes[1] = -1000; label_bytes[2] = '>';
+  rec r; axp_app *a = make(&r, &LABEL);
+  assert(axp_app_start(a) == AXP_UI_OK && !strcmp(r.nodes[2].text, "<Z>"));
+  /* A field that changes its action is a new field, so its node is rebuilt. */
+  const int creates = r.creates;
+  label_bytes[1] = '-';
+  assert(axp_app_press(a, r.nodes[3].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(r.creates == creates + 1 && r.removes == 1 && !strcmp(r.nodes[2].text, "<->"));
+  finish(a);
+  field_kind_action = 1000;
+
+  label_bytes[1] = -999; assert(label_fails() == AXP_UI_BAD_ARGUMENT); /* never shown */
+  label_bytes[1] = -1001; assert(label_fails() == AXP_UI_BAD_ARGUMENT);
+  label_bytes[1] = INT64_MIN; assert(label_fails() == AXP_UI_BAD_ARGUMENT);
+  label_bytes[1] = -1000; label_kind = AXP_NODE_BUTTON; assert(label_fails() == AXP_UI_BAD_ARGUMENT);
+  label_kind = AXP_NODE_TEXT;
+
+  /* An insert counts as 256 bytes whatever the field holds. */
+  for (int i = 0; i < 600; ++i) label_bytes[i] = 'a';
+  label_bytes[0] = -1000;
+  label_len = 257; assert(label_fails() == 0);
+  label_len = 258; assert(label_fails() == AXP_UI_QUOTA);
+  label_bytes[1] = -1000; label_len = 2; assert(label_fails() == 0);
+  label_len = 3; assert(label_fails() == AXP_UI_QUOTA);
+  label_bytes[2] = -1000; assert(label_fails() == AXP_UI_QUOTA);
+
+  /* Half a character on each side would be valid only until someone types. */
+  label_field_len = 4;
+  label_len = 3; label_bytes[0] = 0xC3; label_bytes[1] = -1000; label_bytes[2] = 0xA9;
+  assert(label_fails() == AXP_UI_BAD_ARGUMENT);
+  label_field_len = 5;
+}
+
+/* Shows one field per state, each with its own action. */
+static int64_t m_update(int64_t s, int64_t action) { (void)action; return s + 1; }
+static int64_t m_count(int64_t s) { (void)s; return 2; }
+static int64_t m_kind(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : AXP_NODE_FIELD; }
+static int64_t m_action(int64_t s, int64_t n) { return n == 0 ? 0 : 1 + s * AXP_FIELD_ACTIONS; }
+static int64_t m_len(int64_t s, int64_t n) { (void)s; return n == 0 ? 0 : 4; }
+static int64_t m_byte(int64_t s, int64_t n, int64_t p) { (void)s; (void)n; return "N\n0\n"[p]; }
+static const axp_guest_v1 MANY = {g_major, g_minor, g_init, m_update, m_count, m_kind, g_parent, m_action, m_len, m_byte};
+static void test_field_limit(void) {
+  rec r; axp_app *a = make(&r, &MANY);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  for (uint32_t i = 1; i < AXP_UI_MAX_FIELDS; ++i)
+    assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  /* An outside batch with one field too many is refused and changes nothing. */
+  uint8_t bytes[128];
+  axp_wire_writer w; axp_wire_writer_init(&w, bytes, sizeof bytes);
+  axp_wire_write_create(&w, AXP_NODE_FIELD, 3, 1, 900000, (const uint8_t *)"N\n0\n", 4);
+  axp_ui_batch_v1 b; memset(&b, 0, sizeof b);
+  b.struct_size = sizeof b; b.scene = axp_app_scene(a); b.expected_revision = axp_app_revision(a);
+  b.encoded_data = bytes; b.encoded_size = (uint32_t)w.size; b.operation_count = w.op_count;
+  const int creates = r.creates;
+  assert(axp_app_submit(a, &b) == AXP_UI_QUOTA && r.creates == creates && !axp_app_quarantined(a));
+  /* One of the sixteen may return. */
+  axp_wire_writer_init(&w, bytes, sizeof bytes);
+  axp_wire_write_create(&w, AXP_NODE_FIELD, 3, 1, 1, (const uint8_t *)"N\n1\nhey", 7);
+  axp_wire_write_set_text(&w, 3, (const uint8_t *)"N\n2\nyou", 7);
+  b.encoded_size = (uint32_t)w.size; b.operation_count = w.op_count;
+  assert(axp_app_submit(a, &b) == AXP_UI_OK && !strcmp(r.nodes[3].text, "N\n2\nyou"));
+  assert(type(a, &r, 3, 2, "you") == AXP_UI_OK && type(a, &r, 3, 2, "me") == AXP_UI_QUEUED);
+  finish(a);
+
+  a = make(&r, &MANY);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  for (uint32_t i = 1; i < AXP_UI_MAX_FIELDS; ++i)
+    assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(axp_app_press(a, r.nodes[2].token) == AXP_UI_QUEUED);
+  assert(axp_app_drain(a) == AXP_UI_QUARANTINED && r.last_quarantine == AXP_UI_QUOTA);
+  finish(a);
+}
+
+/* Two fields, actions 1000 and 2000, with a label showing both. */
+static int64_t p_count(int64_t s) { (void)s; return 4; }
+static int64_t p_kind(int64_t s, int64_t n) { (void)s; return n == 0 ? AXP_NODE_COLUMN : n == 3 ? AXP_NODE_TEXT : AXP_NODE_FIELD; }
+static int64_t p_action(int64_t s, int64_t n) { (void)s; return n == 1 || n == 2 ? n * 1000 : 0; }
+static int64_t p_len(int64_t s, int64_t n) { (void)s; return n == 0 ? 0 : n == 3 ? 2 : 4; }
+static int64_t p_byte(int64_t s, int64_t n, int64_t p) { (void)s; return n == 3 ? -1000 * (p + 1) : "N\n0\n"[p]; }
+static const axp_guest_v1 PAIR = {g_major, g_minor, g_init, g_update, p_count, p_kind, g_parent, p_action, p_len, p_byte};
+static void test_two_fields_are_separate(void) {
+  rec r; axp_app *a = make(&r, &PAIR);
+  assert(axp_app_start(a) == AXP_UI_OK);
+  assert(type(a, &r, 2, 0, "same") == AXP_UI_QUEUED && type(a, &r, 3, 0, "same") == AXP_UI_QUEUED);
+  assert(type(a, &r, 2, 0, "one") == AXP_UI_QUEUED && axp_app_pending_events(a) == 3);
+  assert(axp_app_drain(a) == AXP_UI_OK && !strcmp(r.nodes[4].text, "onesame"));
+  finish(a);
+}
+
+static void test_edits_follow_their_tickets(void) {
+  rec r; memset(&r, 0, sizeof r); atomic_init(&r.drains, 0); r.on_ui = 1;
+  axp_adapter_v2 v2 = {adapter_for(&r), post_ticket};
+  v2.base.struct_size = sizeof v2;
+  axp_app *a = NULL;
+  posted = 0;
+  assert(axp_app_create(&FORM, &v2.base, &a) == AXP_UI_OK && axp_app_start(a) == AXP_UI_OK);
+  assert(type(a, &r, 2, 0, "a") == AXP_UI_QUEUED);
+  assert(axp_app_press(a, r.nodes[7].token) == AXP_UI_QUEUED);
+  assert(type(a, &r, 2, 0, "b") == AXP_UI_QUEUED && type(a, &r, 2, 0, "bc") == AXP_UI_QUEUED);
+  assert(posted == 3); /* "b" and "bc" share a ticket */
+  assert(axp_dispatch_settle(tickets[2]) == AXP_UI_OK && !strcmp(r.nodes[3].text, "Hi bc!"));
+  assert(axp_dispatch_settle(tickets[0]) == AXP_UI_OK && !strcmp(r.nodes[3].text, "Hi bc!"));
+  assert(axp_app_stale_presses(a) == 1);
+  axp_dispatch_cancel(tickets[1]);
+  finish(a);
+
+  memset(&r, 0, sizeof r); atomic_init(&r.drains, 0); r.on_ui = 1;
+  axp_adapter_v3 v3 = {{adapter_for(&r), NULL}, post_value};
+  v3.base.base.struct_size = sizeof v3;
+  posted = 0;
+  assert(axp_app_create(&FORM, &v3.base.base, &a) == AXP_UI_OK && axp_app_start(a) == AXP_UI_OK);
+  assert(type(a, &r, 2, 0, "a") == AXP_UI_QUEUED && type(a, &r, 2, 0, "ab") == AXP_UI_QUEUED);
+  assert(posted == 1 && axp_dispatch_value_settle(values[0]) == AXP_UI_OK);
+  assert(!strcmp(r.nodes[3].text, "Hi ab!"));
+  assert(type(a, &r, 2, 0, "abx") == AXP_UI_QUEUED && axp_dispatch_value_cancel(values[1]) == AXP_UI_OK);
+  assert(axp_app_pending_events(a) == 0 && type(a, &r, 2, 0, "ab") == AXP_UI_OK);
+  finish(a);
+}
+
+typedef struct field_hammer { axp_app *app; axp_ui_handle_v1 token; } field_hammer;
+static void *hammer_while_typing(void *ctx) {
+  const field_hammer *h = ctx;
+  for (int i = 0; i < 2000; ++i) (void)axp_app_press(h->app, h->token);
+  return NULL;
+}
+static void test_typing_while_others_press(void) {
+  rec r; axp_app *a = start_form(&r);
+  field_hammer h = {a, r.nodes[7].token};
+  pthread_t threads[2];
+  for (int i = 0; i < 2; ++i) assert(pthread_create(&threads[i], NULL, hammer_while_typing, &h) == 0);
+  char text[2] = "a";
+  for (int i = 0; i < 2000; ++i) {
+    text[0] = (char)('a' + i % 26);
+    const axp_ui_result typed = type(a, &r, 2, 0, text);
+    assert(typed == AXP_UI_QUEUED || typed == AXP_UI_QUOTA || typed == AXP_UI_OK);
+    if (i % 3 == 0) assert(axp_app_drain(a) == AXP_UI_OK);
+  }
+  for (int i = 0; i < 2; ++i) pthread_join(threads[i], NULL);
+  assert(axp_app_drain(a) == AXP_UI_OK);
+  assert(type(a, &r, 2, 0, "ok") == AXP_UI_QUEUED && axp_app_drain(a) == AXP_UI_OK);
+  assert(!strcmp(r.nodes[3].text, "Hi ok!"));
+  finish(a);
+}
+
+static rec *smoke_rec;
+static axp_app *smoke_app;
+static int smoke_read(void *ctx, uint32_t node, char *out, size_t cap) {
+  (void)ctx; (void)cap; strcpy(out, smoke_rec->nodes[node].text); return 1;
+}
+static int smoke_press(void *ctx, uint32_t node) {
+  (void)ctx; return axp_app_press(smoke_app, smoke_rec->nodes[node].token) == AXP_UI_QUEUED;
+}
+static int smoke_type(void *ctx, uint32_t node, const char *text) {
+  (void)ctx; return type(smoke_app, smoke_rec, node, 0, text) == AXP_UI_QUEUED;
+}
+static void test_smoke_types(void) {
+  static const axp_smoke_step steps[] = {
+      {AXP_SMOKE_TYPE, 2, "Al"}, {AXP_SMOKE_EXPECT, 3, "Hi Al!"}, {AXP_SMOKE_PRESS, 2, 0},
+      {AXP_SMOKE_EXPECT, 4, "len=2 enters=1"}, {AXP_SMOKE_END, 0, 0}};
+  rec r; axp_app *a = start_form(&r);
+  smoke_rec = &r; smoke_app = a;
+  axp_smoke_script script = {"form", steps, 3, 0};
+  axp_smoke_driver d = {NULL, smoke_press, smoke_read, NULL, NULL, smoke_type};
+  axp_smoke smoke;
+  axp_smoke_begin(&smoke, &script);
+  axp_smoke_status status;
+  while ((status = axp_smoke_tick(&smoke, a, &d)) == AXP_SMOKE_RUNNING) {
+    script.final_trace = axp_app_trace(a);
+    assert(axp_app_drain(a) == AXP_UI_OK);
+  }
+  assert(status == AXP_SMOKE_PASS);
+  d.type = NULL;
+  axp_smoke_begin(&smoke, &script);
+  assert(axp_smoke_tick(&smoke, a, &d) == AXP_SMOKE_FAIL && strstr(smoke.message, "cannot type"));
+  finish(a);
+}
+
 int main(void) {
   test_happy_path();
   test_trace_is_deterministic_despite_random_tokens();
@@ -782,6 +1176,17 @@ int main(void) {
   test_submit_abi();
   test_concurrent_press();
   test_smoke_waits_for_visibility();
+  test_field_sends_the_whole_text();
+  test_fast_typing_shares_one_event();
+  test_guest_replaces_field_text();
+  test_rebuilt_field_keeps_what_was_typed();
+  test_bad_edits();
+  test_inserts();
+  test_field_limit();
+  test_two_fields_are_separate();
+  test_edits_follow_their_tickets();
+  test_typing_while_others_press();
+  test_smoke_types();
   /* Destroying a live, unclosed app must still release its scene cleanly. */
   {
     rec r; axp_app *a = make(&r, &GOOD);

@@ -23,18 +23,49 @@ enum { HANDLE_KIND_SCENE = 1 };
 /* Stops a guest from spending unbounded time building one view. */
 #define MAX_TEXT_BYTES AXP_UI_MAX_TEXT_BYTES
 
+/* Each insert counts as a full field, so two already use the whole limit. */
+#define MAX_TEXT_INSERTS (MAX_TEXT_BYTES / AXP_UI_MAX_FIELD_BYTES)
+
 typedef struct staged_node {
   uint8_t kind;
   uint32_t parent; /* wire id; 0 = scene root */
   int64_t action;
   uint32_t text_len;
   uint8_t text[MAX_TEXT_BYTES];
+  /* A TEXT node's inserts, in order: where in `text`, and which field. */
+  uint32_t insert_count;
+  uint32_t insert_at[MAX_TEXT_INSERTS];
+  int64_t insert_field[MAX_TEXT_INSERTS];
 } staged_node;
 
 typedef struct retained_node {
   uint32_t text_len;
   uint8_t text[MAX_TEXT_BYTES];
+  int64_t field_action; /* 0 unless the node is a field */
 } retained_node;
+
+/* What the user sees in a field. Kept until the app closes, also while the field
+ * is off screen. `action` names the field; 0 marks a free slot. */
+typedef struct field_text {
+  int64_t action;
+  int64_t revision;
+  uint64_t last_edit;
+  uint32_t len;
+  uint8_t text[AXP_UI_MAX_FIELD_BYTES];
+} field_text;
+
+typedef enum event_kind { EVENT_PRESS = 0, EVENT_PICK = 1, EVENT_EDIT = 2 } event_kind;
+typedef struct event_input {
+  event_kind kind;
+  int64_t value; /* PICK: the slider value */
+  /* EDIT: the whole new text, for the field and revision the user saw. Edits
+   * name the field and not its token, so typing survives a rebuilt widget. */
+  int64_t field;
+  int64_t revision;
+  uint64_t number;
+  uint32_t len;
+  uint8_t text[AXP_UI_MAX_FIELD_BYTES];
+} event_input;
 
 struct axp_dispatch_ticket { axp_app *app; uint64_t sequence; };
 
@@ -59,6 +90,8 @@ struct axp_app {
   axp_wire_tree stage;
   retained_node retained[AXP_UI_MAX_NODES + 1u];
   staged_node view[AXP_UI_MAX_NODES];
+  field_text fields[AXP_UI_MAX_FIELDS]; /* UI thread only */
+  uint64_t edit_count;
   uint8_t encoded[ATTOXP_UI_MAX_BYTES];
   uint8_t copied[ATTOXP_UI_MAX_BYTES];
 
@@ -69,7 +102,7 @@ struct axp_app {
   /* 0 denotes v1 callback; each v2 event has a unique scene-local sequence.
    * Cancel and settle target exactly their own queued event, not all events. */
   uint64_t queue_dispatch_sequences[QUEUE_CAPACITY];
-  int64_t queue_values[QUEUE_CAPACITY]; /* picked value; 0 unless a slider */
+  event_input queue_inputs[QUEUE_CAPACITY];
   uint64_t next_dispatch_sequence;
   uint32_t queue_head, queue_count;
   /* Live press tokens by node id; all zero when the node has none. These are not
@@ -188,16 +221,16 @@ static uint32_t find_press_token(const axp_app *a, axp_handle token) {
   return 0;
 }
 
-/* Caller holds queue_mu. Returns AXP_UI_QUEUED if the press may be queued.
- * `picked` is NULL for a plain press. */
-static axp_ui_result admit_press(const axp_app *a, axp_handle token, const int64_t *picked) {
+/* Caller holds queue_mu. Returns AXP_UI_QUEUED if the event may be queued. */
+static axp_ui_result admit_press(const axp_app *a, axp_handle token, const event_input *in) {
   const uint32_t id = find_press_token(a, token);
   if (id == 0) return AXP_UI_STALE;
   const axp_wire_slider *range = &a->press_ranges[id];
   const int is_slider = range->min < range->max;
-  if (is_slider != (picked != NULL)) return AXP_UI_BAD_ARGUMENT;
+  const int is_pick = in->kind == EVENT_PICK;
+  if (is_slider != is_pick) return AXP_UI_BAD_ARGUMENT;
   /* The guest may have narrowed the range while the user was dragging. */
-  if (picked && (*picked < range->min || *picked > range->max)) return AXP_UI_STALE;
+  if (is_pick && (in->value < range->min || in->value > range->max)) return AXP_UI_STALE;
   return AXP_UI_QUEUED;
 }
 
@@ -205,18 +238,97 @@ static axp_ui_result admit_press(const axp_app *a, axp_handle token, const int64
  * vendored attoxp_wire.c, which is static there. */
 static int interactive_kind(uint8_t kind) {
   return kind == AXP_NODE_BUTTON || kind == AXP_NODE_SWITCH ||
-         kind == AXP_NODE_SLIDER;
+         kind == AXP_NODE_SLIDER || kind == AXP_NODE_FIELD;
+}
+
+static field_text *find_field(field_text *fields, int64_t action) {
+  for (uint32_t i = 0; action > 0 && i < AXP_UI_MAX_FIELDS; ++i)
+    if (fields[i].action == action) return &fields[i];
+  return NULL;
+}
+
+/* Applies the guest's side of a field: its contents count when the field first
+ * appears and when the revision changes. Repeating a call changes nothing. */
+static axp_ui_result sync_field(field_text *fields, int64_t action, const uint8_t *text,
+                                size_t len) {
+  axp_wire_field from_guest;
+  if (action < 1 || !axp_wire_parse_field(text, len, &from_guest)) return AXP_UI_BAD_ARGUMENT;
+  field_text *f = find_field(fields, action);
+  if (f && f->revision == from_guest.revision) return AXP_UI_OK;
+  for (uint32_t i = 0; !f && i < AXP_UI_MAX_FIELDS; ++i)
+    if (fields[i].action == 0) f = &fields[i];
+  if (!f) return AXP_UI_QUOTA;
+  f->action = action;
+  f->revision = from_guest.revision;
+  f->len = (uint32_t)from_guest.contents_len;
+  memcpy(f->text, from_guest.contents, from_guest.contents_len);
+  return AXP_UI_OK;
+}
+
+/* Runs sync_field for every field text in a validated batch, in order. `fields`
+ * is a copy, so a batch with one field too many is refused before anything changes. */
+static axp_ui_result sync_batch_fields(const axp_app *a, size_t size, field_text *fields) {
+  int64_t actions[AXP_UI_MAX_NODES + 1u];
+  for (uint32_t id = 0; id <= AXP_UI_MAX_NODES; ++id)
+    actions[id] = a->tree.nodes[id].kind == AXP_NODE_FIELD ? a->tree.nodes[id].action : 0;
+  axp_wire_cursor cursor;
+  axp_wire_cursor_init(&cursor, a->copied, size);
+  axp_wire_op op;
+  while (axp_wire_next(&cursor, &op) == 1) {
+    if (op.code == AXP_WIRE_CREATE)
+      actions[op.id] = op.kind == AXP_NODE_FIELD ? op.action : 0;
+    if ((op.code == AXP_WIRE_CREATE || op.code == AXP_WIRE_SET_TEXT) && actions[op.id] != 0) {
+      const axp_ui_result synced = sync_field(fields, actions[op.id], op.text, op.text_len);
+      if (synced != AXP_UI_OK) return synced;
+    }
+  }
+  return AXP_UI_OK;
+}
+
+/* Caller holds queue_mu. The newest edit that has not run yet, or NULL. */
+static event_input *newest_edit(axp_app *a, int64_t field, int64_t revision) {
+  for (uint32_t pos = a->queue_count; pos > 0; --pos) {
+    event_input *in = &a->queue_inputs[(a->queue_head + pos - 1) % QUEUE_CAPACITY];
+    if (in->kind == EVENT_EDIT && in->field == field && in->revision == revision) return in;
+  }
+  return NULL;
+}
+
+/* Copies a node's text for the adapter. A field's contents become what the user
+ * should see: a queued edit, else the stored text. The guest's own contents may be
+ * older than either. */
+static void adapter_text(axp_app *a, const axp_wire_op *op, int64_t field_action, char *out) {
+  size_t len = op->text_len;
+  memcpy(out, op->text, len);
+  axp_wire_field f;
+  if (field_action != 0 && axp_wire_parse_field(op->text, op->text_len, &f)) {
+    len -= f.contents_len;
+    axp_mutex_lock(&a->queue_mu);
+    const event_input *typed = newest_edit(a, field_action, f.revision);
+    const field_text *stored = find_field(a->fields, field_action);
+    if (typed) {
+      memcpy(out + len, typed->text, typed->len);
+      len += typed->len;
+    } else if (stored && stored->revision == f.revision) {
+      memcpy(out + len, stored->text, stored->len);
+      len += stored->len;
+    } else {
+      len += f.contents_len;
+    }
+    axp_mutex_unlock(&a->queue_mu);
+  }
+  out[len] = '\0';
 }
 
 static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
-  char text[MAX_TEXT_BYTES + 1u];
+  char text[MAX_TEXT_BYTES + AXP_UI_MAX_FIELD_BYTES + 1u];
   retained_node *r = &a->retained[op->id];
   void *ctx = a->adapter.ctx;
   switch (op->code) {
     case AXP_WIRE_CREATE: {
-      memcpy(text, op->text, op->text_len);
-      text[op->text_len] = '\0';
       memset(r, 0, sizeof *r);
+      if (op->kind == AXP_NODE_FIELD) r->field_action = op->action;
+      adapter_text(a, op, r->field_action, text);
       memcpy(r->text, op->text, op->text_len);
       r->text_len = op->text_len;
       axp_ui_handle_v1 ui_token;
@@ -236,8 +348,7 @@ static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
       return a->adapter.create_node(ctx, op->id, op->kind, op->parent, text, token);
     }
     case AXP_WIRE_SET_TEXT:
-      memcpy(text, op->text, op->text_len);
-      text[op->text_len] = '\0';
+      adapter_text(a, op, r->field_action, text);
       memcpy(r->text, op->text, op->text_len);
       r->text_len = op->text_len;
       if (a->stage.nodes[op->id].kind == AXP_NODE_SLIDER) {
@@ -276,6 +387,11 @@ static axp_ui_result app_submit(axp_app *a, const axp_ui_batch_v1 *b) {
   const axp_ui_result valid = axp_wire_validate(&a->tree, a->copied, b->encoded_size,
                                                 b->operation_count, &a->stage);
   if (valid != AXP_UI_OK) return valid;
+  field_text fields[AXP_UI_MAX_FIELDS];
+  memcpy(fields, a->fields, sizeof fields);
+  const axp_ui_result synced = sync_batch_fields(a, b->encoded_size, fields);
+  if (synced != AXP_UI_OK) return synced;
+  memcpy(a->fields, fields, sizeof fields);
 
   a->committing = 1;
   axp_wire_cursor cursor;
@@ -311,6 +427,38 @@ axp_ui_result axp_app_submit(axp_app *a, const axp_ui_batch_v1 *batch) {
   return app_submit(a, batch);
 }
 
+/* Each piece of text between inserts must be valid on its own. Otherwise an empty
+ * field could join two halves of a character, and typing would stop the app. */
+static axp_ui_result check_inserts(const staged_node *n) {
+  if (n->text_len + n->insert_count * AXP_UI_MAX_FIELD_BYTES > MAX_TEXT_BYTES)
+    return AXP_UI_QUOTA;
+  uint32_t from = 0;
+  for (uint32_t i = 0; i < n->insert_count; ++i) {
+    if (!axp_wire_valid_text(n->text + from, n->insert_at[i] - from)) return AXP_UI_BAD_ARGUMENT;
+    from = n->insert_at[i];
+  }
+  return axp_wire_valid_text(n->text + from, n->text_len - from) ? AXP_UI_OK
+                                                                 : AXP_UI_BAD_ARGUMENT;
+}
+static axp_ui_result fill_inserts(axp_app *a, staged_node *n) {
+  uint8_t text[MAX_TEXT_BYTES];
+  uint32_t len = 0, from = 0;
+  for (uint32_t i = 0; i < n->insert_count; ++i) {
+    const field_text *f = find_field(a->fields, n->insert_field[i]);
+    if (!f) return AXP_UI_BAD_ARGUMENT; /* never shown */
+    memcpy(text + len, n->text + from, n->insert_at[i] - from);
+    len += n->insert_at[i] - from;
+    from = n->insert_at[i];
+    memcpy(text + len, f->text, f->len);
+    len += f->len;
+  }
+  memcpy(text + len, n->text + from, n->text_len - from);
+  len += n->text_len - from;
+  memcpy(n->text, text, len);
+  n->text_len = len;
+  return AXP_UI_OK;
+}
+
 /* Reads the whole view through the untrusted scalar boundary. */
 static axp_ui_result pull_view(axp_app *a, uint32_t *out_count) {
   const axp_guest_v1 *g = &a->guest;
@@ -320,22 +468,45 @@ static axp_ui_result pull_view(axp_app *a, uint32_t *out_count) {
   for (int64_t i = 0; i < count; ++i) {
     staged_node *n = &a->view[i];
     const int64_t kind = g->node_kind(state, i);
-    if (kind < AXP_NODE_COLUMN || kind > AXP_NODE_SLIDER) return AXP_UI_BAD_ARGUMENT;
+    if (kind < AXP_NODE_COLUMN || kind > AXP_NODE_FIELD) return AXP_UI_BAD_ARGUMENT;
     const int64_t parent = g->node_parent(state, i);
     /* parent < node makes a cycle unrepresentable. */
     if (i == 0 ? parent != -1 : (parent < 0 || parent >= i)) return AXP_UI_BAD_ARGUMENT;
     const int64_t len = g->node_text_len(state, i);
     if (len < 0) return AXP_UI_BAD_ARGUMENT;
     if (len > (int64_t)MAX_TEXT_BYTES) return AXP_UI_QUOTA;
+    n->text_len = 0;
+    n->insert_count = 0;
     for (int64_t p = 0; p < len; ++p) {
       const int64_t byte = g->node_text_byte(state, i, p);
+      if (byte < 0 && byte != INT64_MIN && kind == AXP_NODE_TEXT) {
+        if (n->insert_count == MAX_TEXT_INSERTS) return AXP_UI_QUOTA;
+        n->insert_at[n->insert_count] = n->text_len;
+        n->insert_field[n->insert_count++] = -byte;
+        continue;
+      }
       if (byte < 0 || byte > 255) return AXP_UI_BAD_ARGUMENT;
-      n->text[p] = (uint8_t)byte;
+      n->text[n->text_len++] = (uint8_t)byte;
+    }
+    if (n->insert_count != 0) {
+      const axp_ui_result checked = check_inserts(n);
+      if (checked != AXP_UI_OK) return checked;
     }
     n->kind = (uint8_t)kind;
     n->parent = (uint32_t)(parent + 1);
     n->action = g->node_action(state, i);
-    n->text_len = (uint32_t)len;
+  }
+  /* All fields first, so a label is right in the commit that clears its field. */
+  for (int64_t i = 0; i < count; ++i) {
+    const staged_node *n = &a->view[i];
+    if (n->kind != AXP_NODE_FIELD) continue;
+    const axp_ui_result synced = sync_field(a->fields, n->action, n->text, n->text_len);
+    if (synced != AXP_UI_OK) return synced;
+  }
+  for (int64_t i = 0; i < count; ++i) {
+    if (a->view[i].insert_count == 0) continue;
+    const axp_ui_result filled = fill_inserts(a, &a->view[i]);
+    if (filled != AXP_UI_OK) return filled;
   }
   *out_count = (uint32_t)count;
   return AXP_UI_OK;
@@ -348,6 +519,8 @@ static void diff_view(axp_app *a, uint32_t count, axp_wire_writer *w) {
   while (m < count) {
     const axp_wire_node *old = &a->tree.nodes[m + 1];
     if (!old->live || old->kind != a->view[m].kind || old->parent != a->view[m].parent) break;
+    /* Another action is another field. */
+    if (old->kind == AXP_NODE_FIELD && old->action != a->view[m].action) break;
     m++;
   }
   /* Leaves first. Ids above m never parent ids at or below m in a guest tree. */
@@ -519,7 +692,7 @@ static axp_value_entry *value_find(axp_dispatch_value_v3 token) {
  * operation releases value_registry_mu before touching app.queue_mu.
  * Never call a guest or adapter while either mutex is held. */
 static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token,
-                                     const int64_t *picked) {
+                                     const event_input *in) {
   /* Reject obvious invalid admissions before requesting OS entropy. These
    * checks are only advisory: close, quarantine, revocation and queue quotas
    * MUST be revalidated after random draws under the final registry/scene
@@ -528,7 +701,7 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token,
   axp_ui_result preliminary = AXP_UI_QUEUED;
   if (a->closed || a->destroy_requested) preliminary = AXP_UI_CLOSED_SCENE;
   else if (a->quarantined) preliminary = AXP_UI_QUARANTINED;
-  else if ((preliminary = admit_press(a, from_ui(token), picked)) != AXP_UI_QUEUED) {}
+  else if ((preliminary = admit_press(a, from_ui(token), in)) != AXP_UI_QUEUED) {}
   else if (a->queue_count == QUEUE_CAPACITY ||
            a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
            a->next_dispatch_sequence == UINT64_MAX)
@@ -552,7 +725,7 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token,
   axp_ui_result result = AXP_UI_QUEUED;
   if (a->closed || a->destroy_requested) result = AXP_UI_CLOSED_SCENE;
   else if (a->quarantined) result = AXP_UI_QUARANTINED;
-  else if ((result = admit_press(a, from_ui(token), picked)) != AXP_UI_QUEUED) {}
+  else if ((result = admit_press(a, from_ui(token), in)) != AXP_UI_QUEUED) {}
   else if (!entry || a->queue_count == QUEUE_CAPACITY ||
            a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
            a->next_dispatch_sequence == UINT64_MAX ||
@@ -565,7 +738,7 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token,
     const uint32_t slot = (a->queue_head + a->queue_count) % QUEUE_CAPACITY;
     a->queue[slot] = from_ui(token);
     a->queue_dispatch_sequences[slot] = sequence;
-    a->queue_values[slot] = picked ? *picked : 0;
+    a->queue_inputs[slot] = *in;
     ++a->queue_count;
     ++a->dispatch_claims; /* strong claim before any posted callback */
     entry->value = value;
@@ -586,17 +759,67 @@ static axp_ui_result app_press_value(axp_app *a, axp_ui_handle_v1 token,
   return result;
 }
 
-static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const int64_t *picked);
+static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const event_input *in);
 
 axp_ui_result axp_app_press(axp_app *a, axp_ui_handle_v1 token) {
-  return app_press(a, token, NULL);
+  const event_input in = {.kind = EVENT_PRESS};
+  return app_press(a, token, &in);
 }
 axp_ui_result axp_app_press_slider(axp_app *a, axp_ui_handle_v1 token, int64_t value) {
-  return app_press(a, token, &value);
+  const event_input in = {.kind = EVENT_PICK, .value = value};
+  return app_press(a, token, &in);
+}
+int64_t axp_app_field(axp_app *a, axp_ui_handle_v1 token) {
+  if (!a) return 0;
+  axp_mutex_lock(&a->queue_mu);
+  const uint32_t id = find_press_token(a, from_ui(token));
+  axp_mutex_unlock(&a->queue_mu);
+  return a->retained[id].field_action; /* 0 for id 0, which is unused */
+}
+axp_ui_result axp_app_edit(axp_app *a, axp_ui_handle_v1 token, int64_t revision,
+                           const char *text, size_t len) {
+  if (!a || len > AXP_UI_MAX_FIELD_BYTES || !axp_wire_valid_line((const uint8_t *)text, len))
+    return AXP_UI_BAD_ARGUMENT;
+  if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
+  if (a->closed) return AXP_UI_CLOSED_SCENE;
+  if (a->quarantined) return AXP_UI_QUARANTINED;
+  event_input in = {.kind = EVENT_EDIT, .revision = revision, .len = (uint32_t)len};
+  if (len) memcpy(in.text, text, len);
+
+  axp_mutex_lock(&a->queue_mu);
+  const uint32_t id = find_press_token(a, from_ui(token));
+  in.field = a->retained[id].field_action;
+  const field_text *f = find_field(a->fields, in.field);
+  axp_ui_result result = AXP_UI_QUEUED;
+  if (id == 0) {
+    result = AXP_UI_STALE;
+  } else if (!f) {
+    result = AXP_UI_BAD_ARGUMENT; /* not a field */
+  } else if (f->revision != revision) {
+    result = AXP_UI_STALE; /* the guest has replaced this text */
+  } else {
+    event_input *typed = newest_edit(a, in.field, revision);
+    const uint8_t *now = typed ? typed->text : f->text;
+    if ((typed ? typed->len : f->len) == in.len && memcmp(now, in.text, in.len) == 0) {
+      result = AXP_UI_OK;
+    } else if (typed && typed == &a->queue_inputs[(a->queue_head + a->queue_count - 1) %
+                                                  QUEUE_CAPACITY]) {
+      /* Nothing was queued after that edit, so fast typing shares its slot and
+       * its scheduled drain. */
+      typed->len = in.len;
+      memcpy(typed->text, in.text, in.len);
+      axp_mutex_unlock(&a->queue_mu);
+      return AXP_UI_QUEUED;
+    }
+  }
+  axp_mutex_unlock(&a->queue_mu);
+  if (result != AXP_UI_QUEUED) return result;
+  in.number = ++a->edit_count;
+  return app_press(a, token, &in);
 }
 
-static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const int64_t *picked) {
-  if (a && a->post_drain_value) return app_press_value(a, token, picked);
+static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const event_input *in) {
+  if (a && a->post_drain_value) return app_press_value(a, token, in);
   if (!a) return AXP_UI_BAD_ARGUMENT;
   /* v2 has one heap-owned claim per successful post. Allocate BEFORE
    * queue_mu and before publishing an event so OOM cannot leave a ghost
@@ -613,7 +836,7 @@ static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const int64_t
     result = AXP_UI_CLOSED_SCENE;
   } else if (a->quarantined) {
     result = AXP_UI_QUARANTINED;
-  } else if ((result = admit_press(a, from_ui(token), picked)) != AXP_UI_QUEUED) {
+  } else if ((result = admit_press(a, from_ui(token), in)) != AXP_UI_QUEUED) {
     /* `result` says why */
   } else if (a->queue_count == QUEUE_CAPACITY || a->inflight_posts == SIZE_MAX ||
              (ticket && (a->dispatch_claims == MAX_DISPATCH_CLAIMS ||
@@ -624,7 +847,7 @@ static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const int64_t
     a->queue[slot] = from_ui(token);
     if (ticket) ticket->sequence = ++a->next_dispatch_sequence;
     a->queue_dispatch_sequences[slot] = ticket ? ticket->sequence : 0;
-    a->queue_values[slot] = picked ? *picked : 0;
+    a->queue_inputs[slot] = *in;
     a->queue_count++;
     /* The reservation protects the app through the complete post_drain call.
      * Destruction waits for it after close revokes new admissions. */
@@ -664,7 +887,7 @@ static int queue_take_dispatch(axp_app *a, uint64_t sequence,
       const uint32_t to = (a->queue_head + j - 1) % QUEUE_CAPACITY;
       a->queue[to] = a->queue[from];
       a->queue_dispatch_sequences[to] = a->queue_dispatch_sequences[from];
-      a->queue_values[to] = a->queue_values[from];
+      a->queue_inputs[to] = a->queue_inputs[from];
     }
     --a->queue_count;
     return 1;
@@ -672,28 +895,60 @@ static int queue_take_dispatch(axp_app *a, uint64_t sequence,
   return 0;
 }
 
-/* queue_mu required. The picked value of a queued v2/v3 event; read it before
+/* queue_mu required. The input of a queued v2/v3 event; read it before
  * queue_take_dispatch removes the event. */
-static int64_t queued_value(const axp_app *a, uint64_t sequence) {
+static event_input queued_input(const axp_app *a, uint64_t sequence) {
   for (uint32_t pos = 0; pos < a->queue_count; ++pos) {
     const uint32_t slot = (a->queue_head + pos) % QUEUE_CAPACITY;
-    if (a->queue_dispatch_sequences[slot] == sequence) return a->queue_values[slot];
+    if (a->queue_dispatch_sequences[slot] == sequence) return a->queue_inputs[slot];
+  }
+  return (event_input){.kind = EVENT_PRESS};
+}
+
+/* queue_mu required, UI thread. The node an event is for, or 0 if it is gone. */
+static uint32_t find_event_node(const axp_app *a, axp_handle token, const event_input *in) {
+  if (in->kind != EVENT_EDIT) return find_press_token(a, token);
+  for (uint32_t id = 1; id <= AXP_UI_MAX_NODES; ++id) {
+    const axp_wire_node *n = &a->tree.nodes[id];
+    if (n->live && n->kind == AXP_NODE_FIELD && n->action == in->field &&
+        n->field_revision == in->revision)
+      return id;
   }
   return 0;
 }
 
-/* Runs one admitted press on the UI thread. An earlier event may have changed a
- * slider's range since `picked` was queued, so check it again. */
-static axp_ui_result run_press(axp_app *a, uint32_t id, int64_t picked) {
+/* Sends the guest the whole new text, then renders once. */
+static axp_ui_result run_edit(axp_app *a, const event_input *in) {
+  field_text *f = find_field(a->fields, in->field);
+  /* A v2 adapter may settle an older edit last; the newer text stays. */
+  if (!f || in->number < f->last_edit) {
+    ++a->stale_presses;
+    return AXP_UI_OK;
+  }
+  f->last_edit = in->number;
+  f->len = in->len;
+  memcpy(f->text, in->text, in->len);
+  a->state = a->guest.update(a->state, in->field + AXP_FIELD_START);
+  for (uint32_t i = 0; i < in->len; ++i)
+    a->state = a->guest.update(a->state, in->field + AXP_FIELD_BYTE + in->text[i]);
+  a->state = a->guest.update(a->state, in->field + AXP_FIELD_END);
+  return render(a);
+}
+
+/* Runs one admitted event on the UI thread. An earlier event may have changed a
+ * slider's range since this one was queued, so check it again. */
+static axp_ui_result run_event(axp_app *a, uint32_t id, const event_input *in) {
+  if (in->kind == EVENT_EDIT) return run_edit(a, in);
   const axp_wire_node *n = &a->tree.nodes[id];
   int64_t action = n->action;
   if (action == 0) return AXP_UI_OK;
+  if (n->kind == AXP_NODE_FIELD) action += AXP_FIELD_ENTER;
   if (n->kind == AXP_NODE_SLIDER) {
-    if (picked < n->slider.min || picked > n->slider.max) {
+    if (in->value < n->slider.min || in->value > n->slider.max) {
       ++a->stale_presses;
       return AXP_UI_OK;
     }
-    action += picked - n->slider.min; /* cannot overflow: axp_wire_validate */
+    action += in->value - n->slider.min; /* cannot overflow: axp_wire_validate */
   }
   a->state = a->guest.update(a->state, action);
   return render(a);
@@ -738,10 +993,10 @@ axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket) {
   const int closed = a->closed || a->destroy_requested;
   const int quarantined = a->quarantined;
   axp_handle token = {0};
-  const int64_t picked = queued_value(a, ticket->sequence);
+  const event_input in = queued_input(a, ticket->sequence);
   const int found = !closed && !quarantined &&
       queue_take_dispatch(a, ticket->sequence, &token);
-  const uint32_t node_id = found ? find_press_token(a, token) : 0;
+  const uint32_t node_id = found ? find_event_node(a, token, &in) : 0;
   axp_mutex_unlock(&a->queue_mu);
 
   axp_ui_result result = AXP_UI_OK;
@@ -749,7 +1004,7 @@ axp_ui_result axp_dispatch_settle(axp_dispatch_ticket *ticket) {
   else if (quarantined) result = AXP_UI_QUARANTINED;
   else if (!found) result = AXP_UI_STALE;
   else if (node_id == 0) ++a->stale_presses;
-  else result = run_press(a, node_id, picked);
+  else result = run_event(a, node_id, &in);
   a->draining = 0;
   release_dispatch_claim(ticket);
   return result;
@@ -855,17 +1110,17 @@ axp_ui_result axp_dispatch_value_settle(axp_dispatch_value_v3 token) {
     return AXP_UI_QUEUED;
   }
   axp_handle pressed = {0};
-  const int64_t picked = queued_value(a, sequence);
+  const event_input in = queued_input(a, sequence);
   const int found = !closed && !quarantined &&
       queue_take_dispatch(a, sequence, &pressed);
-  const uint32_t id = found ? find_press_token(a, pressed) : 0;
+  const uint32_t id = found ? find_event_node(a, pressed, &in) : 0;
   axp_mutex_unlock(&a->queue_mu);
   axp_ui_result result = AXP_UI_OK;
   if (closed) result = AXP_UI_CLOSED_SCENE;
   else if (quarantined) result = AXP_UI_QUARANTINED;
   else if (!found) result = AXP_UI_STALE;
   else if (id == 0) ++a->stale_presses;
-  else result = run_press(a, id, picked);
+  else result = run_event(a, id, &in);
   a->draining = 0;
   value_retire(token, a);
   return result;
@@ -895,18 +1150,18 @@ axp_ui_result axp_app_drain(axp_app *a) {
       break;
     }
     const axp_handle token = a->queue[a->queue_head];
-    const int64_t picked = a->queue_values[a->queue_head];
+    const event_input in = a->queue_inputs[a->queue_head];
     a->queue_head = (a->queue_head + 1) % QUEUE_CAPACITY;
     a->queue_count--;
     /* The earlier event in this drain may have removed this button. */
-    const uint32_t id = find_press_token(a, token);
+    const uint32_t id = find_event_node(a, token, &in);
     axp_mutex_unlock(&a->queue_mu);
 
     if (id == 0) {
       a->stale_presses++;
       continue;
     }
-    result = run_press(a, id, picked);
+    result = run_event(a, id, &in);
     if (result != AXP_UI_OK) break;
   }
   a->draining = 0;

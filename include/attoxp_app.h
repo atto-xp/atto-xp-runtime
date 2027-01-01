@@ -10,8 +10,8 @@
  *
  * Threading: everything except axp_app_press, axp_app_press_slider, axp_dispatch_cancel and
  * axp_app_pending_dispatches runs on the UI thread. Adapters must not call
- * back into the app except axp_app_press and axp_app_press_slider, or consume v2 dispatch tickets by
- * settle/cancel. Producer threads must be stopped and joined before destroy.
+ * back into the app except axp_app_press, axp_app_press_slider and axp_app_edit, or consume
+ * v2 dispatch tickets by settle/cancel. Producer threads must be stopped and joined before destroy.
  * Legacy v1 post_drain(raw app*) remains caller-quiescence-only; prefer
  * v3 for retry-safe and duplicate-safe value-ticket callbacks. */
 #include <stddef.h>
@@ -37,10 +37,13 @@ typedef struct axp_adapter_v1 {
   void (*post_drain)(void *ctx, axp_app *app);
   /* `text` is NUL-terminated valid UTF-8, borrowed for this call. Append to
    * `parent` (0 = scene root). `press_token` is non-NULL only for buttons,
-   * switches and sliders. Keep its value and hand it to axp_app_press from the
+   * switches, sliders and fields. Keep its value and hand it to axp_app_press from the
    * native callback, or to axp_app_press_slider for a slider. A switch's `text`
    * is "0" or "1"; read a slider's with axp_wire_parse_slider. The guest decides
-   * the new state, which comes back through set_text. Return AXP_UI_UNSUPPORTED for a kind the
+   * the new state, which comes back through set_text. Read a field's with
+   * axp_wire_parse_field: show its contents at create, and after set_text only if
+   * the revision changed. They are what the user should see, including typing the
+   * guest has not handled yet. Report typing with axp_app_edit. Return AXP_UI_UNSUPPORTED for a kind the
    * adapter cannot draw. */
   axp_ui_result (*create_node)(void *ctx, uint32_t id, uint32_t kind, uint32_t parent,
                                const char *text, const axp_ui_handle_v1 *press_token);
@@ -112,6 +115,20 @@ axp_ui_result axp_app_press(axp_app *app, axp_ui_handle_v1 token);
  * kind refuses this, with AXP_UI_BAD_ARGUMENT. AXP_UI_STALE also covers a value
  * outside the slider's current range. */
 axp_ui_result axp_app_press_slider(axp_app *app, axp_ui_handle_v1 token, int64_t value);
+/* UI thread. Call it after every change the user makes to a field, with the whole
+ * text and the revision the widget shows. Also call it before a press, so a button
+ * never acts on old text. Enter is axp_app_press with the field's token. Returns
+ * AXP_UI_QUEUED, or AXP_UI_OK if the text is not new. AXP_UI_STALE means the guest
+ * has replaced the text. On AXP_UI_QUOTA keep the text on screen and call again
+ * after the next commit. The text must pass axp_wire_valid_line and fit in
+ * AXP_UI_MAX_FIELD_BYTES. */
+axp_ui_result axp_app_edit(axp_app *app, axp_ui_handle_v1 token, int64_t revision,
+                           const char *text, size_t len);
+/* UI thread, also from create_node. A number that names the token's field and stays
+ * the same when its node is rebuilt, or 0 if the token is not a live field's. An
+ * adapter uses it to keep the same native widget, and so the cursor, the keyboard
+ * and unfinished input, when a commit removes a field and creates it again. */
+int64_t axp_app_field(axp_app *app, axp_ui_handle_v1 token);
 axp_ui_result axp_app_drain(axp_app *app);
 /* Applies an externally encoded batch. Needs the host's app pointer: the bare
  * axp_ui_submit_v1 has no trusted caller context and stays fail-closed in atto-xp-abi. */
@@ -133,7 +150,8 @@ void axp_app_destroy(axp_app *app);
 uint64_t axp_app_revision(const axp_app *app);
 int64_t axp_app_state(const axp_app *app);
 /* FNV-1a over each committed (revision, wire bytes). Excludes random tokens, so
- * the same guest and inputs must give the same value on every platform. */
+ * the same guest and inputs must give the same value on every platform. A label
+ * that shows a field's text puts that text in the trace, so use it in tests only. */
 uint64_t axp_app_trace(const axp_app *app);
 int axp_app_quarantined(const axp_app *app);
 axp_ui_result axp_app_failure(const axp_app *app);
