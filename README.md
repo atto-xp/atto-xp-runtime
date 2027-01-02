@@ -2,7 +2,7 @@
 
 Actor-to-UI coordination and native resource lifetime.
 
-**Status:** the app runtime that drives a compiled `.atto` guest through a native adapter. `make test`, `make asan` and `make tsan` run it against hostile guests. See `include/attoxp_app.h`.
+**Status:** the app runtime that drives a compiled `.atto` guest through a native adapter. `make test`, `make asan` and `make tsan` run it against hostile guests. See `include/attoxp_app.h`. An app can also be an Atto process that shows several screens: see [docs/APP_PROCESS.md](docs/APP_PROCESS.md) and `include/attoxp_process.h`.
 
 
 ## Scope
