@@ -1,4 +1,5 @@
-//! Runs the `self_check()` of every reference rule in `src/*.atto`.
+//! Runs the `self_check()` of every `.atto` file in `src` and `formal`. The same tool is in
+//! every AttoXP repository.
 //! For each module it requires that:
 //! 1. every name and type is right, also in code that does not run;
 //! 2. `self_check()` returns true and calls every rule;
@@ -8,7 +9,8 @@
 //!
 //! Evidence class: a reference evaluator for a small part of AttoLang, not the
 //! compiler. It knows `define module`, `fnc`, `int`, `bool`, `if`, `return`, calls and
-//! operators. Anything else is an error and is never skipped. Integers are 64 bits wide
+//! operators. Anything else is an error, and so is a file without a `self_check()`, unless
+//! the file is named with `--except`. An exception that is not needed is an error. Integers are 64 bits wide
 //! and an overflow is an error. A result here says nothing about the C runtime, which
 //! does not use these rules.
 //!
@@ -482,8 +484,10 @@ fn take_clause_in(body: &mut [Statement], skip: &mut usize) -> Option<String> {
     })
 }
 
+type Checked<T> = std::result::Result<T, Vec<String>>;
+
 /// How many clauses the rules have, or what is wrong.
-fn check_module(text: &str) -> std::result::Result<usize, Vec<String>> {
+fn check_module(text: &str) -> Checked<usize> {
     let module = parse(text).map_err(|e| vec![e])?;
     check_types(&module).map_err(|e| vec![e])?;
     let (passed, called) = self_check(&module).map_err(|e| vec![e])?;
@@ -512,7 +516,7 @@ fn check_module(text: &str) -> std::result::Result<usize, Vec<String>> {
 
 fn rule_sources() -> Result<Vec<String>> {
     let output = Command::new("git")
-        .args(["ls-files", "-z", "--cached", "--", "src"])
+        .args(["ls-files", "-z", "--cached", "--", "src", "formal"])
         .output()
         .map_err(|e| format!("cannot list tracked Git sources: {e}"))?;
     if !output.status.success() {
@@ -521,7 +525,7 @@ fn rule_sources() -> Result<Vec<String>> {
     let list = String::from_utf8(output.stdout).map_err(|_| "a tracked path is not UTF-8")?;
     let sources: Vec<String> =
         list.split('\0').filter(|p| p.ends_with(".atto")).map(str::to_owned).collect();
-    if sources.is_empty() { Err("no tracked src/*.atto".into()) } else { Ok(sources) }
+    if sources.is_empty() { Err("no tracked .atto sources".into()) } else { Ok(sources) }
 }
 
 fn read(path: &str) -> Result<String> {
@@ -532,36 +536,80 @@ fn read(path: &str) -> Result<String> {
     fs::read_to_string(path).map_err(|e| format!("cannot read: {e}"))
 }
 
-fn main() -> ExitCode {
-    let arguments: Vec<String> = env::args().skip(1).collect();
-    if arguments != ["--all"] {
-        eprintln!("usage: atto_self_check --all");
-        return ExitCode::FAILURE;
+/// The report, or every problem. `files` has the path and the text of each source.
+fn check_all(files: &[(String, String)], except: &[String]) -> Checked<Vec<String>> {
+    let (mut report, mut problems) = (Vec::new(), Vec::new());
+    for path in except.iter().filter(|e| !files.iter().any(|(path, _)| path == *e)) {
+        problems.push(format!("{path}: is excepted but is not a tracked source"));
     }
-    let sources = match rule_sources() {
-        Ok(sources) => sources,
-        Err(e) => {
-            eprintln!("atto_self_check: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut failed = false;
-    for path in &sources {
-        match read(path).map_err(|e| vec![e]).and_then(|text| check_module(&text)) {
-            Ok(clauses) => println!("atto_self_check: {path}: true, and it notices each of {clauses} missing clauses"),
-            Err(problems) => {
-                failed = true;
-                for problem in problems {
-                    eprintln!("atto_self_check: {path}: {problem}");
+    let mut checked = 0;
+    for (path, text) in files {
+        if except.contains(path) {
+            match parse(text) {
+                Ok(module) if module.contains_key("self_check") => {
+                    problems.push(format!("{path}: does not need its exception"));
                 }
+                Ok(_) => report.push(format!("{path}: EXCEPTED, has no self_check")),
+                Err(why) => report.push(format!("{path}: EXCEPTED, cannot be read: {why}")),
+            }
+        } else {
+            match check_module(text) {
+                Ok(clauses) => {
+                    checked += 1;
+                    report.push(format!("{path}: true, and it notices each of {clauses} missing clauses"));
+                }
+                Err(found) => problems.extend(found.iter().map(|p| format!("{path}: {p}"))),
             }
         }
     }
-    if failed {
-        return ExitCode::FAILURE;
+    if checked == 0 {
+        problems.push("no module has a self_check that can run".into());
     }
-    println!("ATTOXP_ATTO_SELF_CHECK_PASS modules={}", sources.len());
-    ExitCode::SUCCESS
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    report.push(format!(
+        "ATTOXP_ATTO_SELF_CHECK_PASS modules={checked} excepted={}",
+        except.len()
+    ));
+    Ok(report)
+}
+
+fn run(except: &[String]) -> Checked<Vec<String>> {
+    let sources = rule_sources().map_err(|e| vec![e])?;
+    let files: Result<Vec<(String, String)>> = sources
+        .into_iter()
+        .map(|path| read(&path).map(|text| (path.clone(), text)).map_err(|e| format!("{path}: {e}")))
+        .collect();
+    check_all(&files.map_err(|e| vec![e])?, except)
+}
+
+/// The paths after `--all`, each with `--except` before it.
+fn exceptions(arguments: &[String]) -> Option<Vec<String>> {
+    let (first, rest) = arguments.split_first()?;
+    let pairs = rest.chunks(2).map(|pair| match pair {
+        [flag, path] if flag == "--except" => Some(path.clone()),
+        _ => None,
+    });
+    if first == "--all" { pairs.collect() } else { None }
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let Some(except) = exceptions(&arguments) else {
+        eprintln!("usage: atto_self_check --all [--except <path>]...");
+        return ExitCode::FAILURE;
+    };
+    match run(&except) {
+        Ok(report) => {
+            report.iter().for_each(|line| println!("{line}"));
+            ExitCode::SUCCESS
+        }
+        Err(problems) => {
+            problems.iter().for_each(|line| eprintln!("atto_self_check: {line}"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -612,6 +660,52 @@ mod tests {
         let taken = |index| take_clause_in(&mut module["f"].body.clone(), &mut { index });
         let all: Vec<String> = (0..).map_while(taken).collect();
         assert_eq!(all, ["if (a && (b || c))", "a", "(b || c)", "b", "c", "if (b && c)", "b", "c"]);
+    }
+
+    fn all(files: &[(&str, &str)], except: &[&str]) -> Checked<Vec<String>> {
+        let files: Vec<_> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        check_all(&files, &except.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn lists_what_it_does_not_run() {
+        let good = with_check("", "true");
+        let odd = with_check("fnc f(): String { return 1; }", "true");
+        let none = "define module m as\npub fnc x(): int { return 1; }\nend\n";
+        let files = [("a", good.as_str()), ("b", none), ("c", odd.as_str())];
+        let report = all(&files, &["b", "c"]).unwrap().join("\n");
+        assert!(report.contains("b: EXCEPTED, has no self_check"), "{report}");
+        assert!(report.contains("c: EXCEPTED, cannot be read: line 3"), "{report}");
+        assert!(report.ends_with("PASS modules=1 excepted=2"), "{report}");
+    }
+
+    #[test]
+    fn denies_a_file_without_a_self_check() {
+        let good = with_check("", "true");
+        let renamed = good.replace("self_check", "self_checks");
+        let spaced = with_check("", "false").replace("self_check()", "self_check ()");
+        let files = [("a", good.as_str()), ("b", renamed.as_str()), ("c", spaced.as_str())];
+        assert_eq!(all(&files, &[]).unwrap_err(), ["b: self_check is not defined", "c: self_check() is false"]);
+        assert_eq!(all(&[("a", "pub fnc x(): int { return 1; }")], &[]).unwrap_err().len(), 2);
+    }
+
+    #[test]
+    fn denies_an_exception_that_is_not_needed() {
+        let good = with_check("", "true");
+        let files = [("a", good.as_str()), ("b", good.as_str())];
+        assert_eq!(all(&files, &["b"]).unwrap_err(), ["b: does not need its exception"]);
+        assert_eq!(all(&files, &["z"]).unwrap_err(), ["z: is excepted but is not a tracked source"]);
+        assert_eq!(all(&[], &[]).unwrap_err(), ["no module has a self_check that can run"]);
+    }
+
+    #[test]
+    fn reads_its_arguments() {
+        let read = |text: &str| exceptions(&text.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(read("--all"), Some(vec![]));
+        assert_eq!(read("--all --except a --except b"), Some(vec!["a".into(), "b".into()]));
+        for wrong in ["", "--none", "--all a", "--all --except", "--all a --except"] {
+            assert_eq!(read(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
