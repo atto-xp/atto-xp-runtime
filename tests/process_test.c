@@ -320,11 +320,36 @@ static void long_texts(void) {
     for (int is_field = 0; is_field < 2; ++is_field) {
       axp_process *p = make();
       window *w = opened_list(p);
-      if (is_field) snprintf(line, sizeof line, "axp1\tshow\tlist\t1\tfield\tf\t0\t%.*s\t%.256s", 253 + over, x, x);
+      if (is_field) snprintf(line, sizeof line, "axp1\tshow\tlist\t1\tfield\tf\t0\t%.*s\t%.256s", 235 + over, x, x);
       else snprintf(line, sizeof line, "axp1\tshow\tlist\t1\ttext\t%.*s", 512 + over, x);
       assert(say(p, line) == AXP_UI_OK && !w->quarantined == !over);
       axp_process_destroy(p);
     }
+  }
+}
+
+/* A label that is accepted stays accepted, however much the user types, and one that is too
+ * long is refused at once and not in the middle of a word. */
+static void label_and_typing(void) {
+  char label[AXP_PROCESS_MAX_LABEL_BYTES + 2], typed[AXP_UI_MAX_FIELD_BYTES + 1], line[700];
+  memset(label, 'L', sizeof label);
+  for (int over = 0; over < 2; ++over) {
+    axp_process *p = make();
+    window *w = opened_list(p);
+    const int size = (int)AXP_PROCESS_MAX_LABEL_BYTES + over;
+    snprintf(line, sizeof line, "axp1\tshow\tlist\t1\tfield\tf\t0\t%.*s\t", size, label);
+    assert(say(p, line) == AXP_UI_OK && !w->quarantined == !over);
+    if (over) assert(strstr(logged, "label is too long"));
+    for (size_t n = 1; !over && n <= AXP_UI_MAX_FIELD_BYTES; ++n) {
+      memset(typed, 'x', n);
+      typed[n] = 0;
+      assert(type(w, 2, typed) == AXP_UI_QUEUED);
+      /* The app changes the text each time, so the revision grows too. */
+      typed[n - 1] = 'y';
+      snprintf(line, sizeof line, "axp1\tshow\tlist\t%zu\tfield\tf\t0\t%.*s\t%s", n + 1, size, label, typed);
+      assert(say(p, line) == AXP_UI_OK && !w->quarantined && shows(w, 2, typed));
+    }
+    axp_process_destroy(p);
   }
 }
 
@@ -355,6 +380,7 @@ static void test_wrong_shows(void) {
     axp_process_destroy(p);
   }
   long_texts();
+  label_and_typing();
   axp_process *p = make();
   window *w = opened_list(p);
   assert(list(p, 99, "") == AXP_UI_OK && w->quarantined); /* an event that never was */

@@ -33,7 +33,8 @@ a download finished.
 | `row COUNT`, `column COUNT` | The next COUNT nodes, next to or below each other. |
 
 The screen itself is a column. A view has at most 127 nodes and 16 fields, and a text has at
-most 512 bytes. A field's text has at most 256 bytes and no control characters.
+most 512 bytes. A field's label has at most 235 bytes. Its text has at most 256 bytes and no
+control characters.
 
 `NAME` and `ROW` together name a control, and no other control of the view may have the same
 pair. `ROW` tells the controls of a list apart. Use a number that stays with the item, not

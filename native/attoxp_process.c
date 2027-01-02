@@ -320,6 +320,7 @@ static int take_field(draft *d, const control *c, uint64_t answers, axp_screen_n
   piece label, contents;
   if (!take_text(d, &label) || !take_text(d, &contents)) return 0;
   if (label.len == 0 || !valid_line(label)) return fail(&d->bad, AXP_UI_BAD_ARGUMENT, "a wrong field label");
+  if (label.len > AXP_PROCESS_MAX_LABEL_BYTES) return fail(&d->bad, AXP_UI_QUOTA, "a field's label is too long");
   if (contents.len > AXP_UI_MAX_FIELD_BYTES) return fail(&d->bad, AXP_UI_QUOTA, "a field's text is too long");
   if (!valid_line(contents)) return fail(&d->bad, AXP_UI_BAD_ARGUMENT, "a field's text is not one line");
   int64_t revision = 0;

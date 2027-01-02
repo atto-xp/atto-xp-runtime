@@ -19,6 +19,9 @@ extern "C" {
 #define AXP_PROCESS_MAX_SCREENS 16u
 #define AXP_PROCESS_MAX_NAME_BYTES 64u
 #define AXP_PROCESS_MAX_LINE_BYTES (1u << 20)
+/* A field's node holds its label, a revision of up to 19 digits, its text and two line ends.
+ * The longest label leaves room for the longest text, so typing can't make a view too long. */
+#define AXP_PROCESS_MAX_LABEL_BYTES (AXP_UI_MAX_TEXT_BYTES - AXP_UI_MAX_FIELD_BYTES - 19u - 2u)
 /* The user can't add more events than this while the app isn't reading. */
 #define AXP_PROCESS_MAX_WAITING_BYTES (1u << 20)
 
