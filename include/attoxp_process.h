@@ -42,6 +42,9 @@ typedef struct axp_process_host_v1 {
   void (*close_screen)(void *ctx, void *screen);
   /* One line, not NUL-terminated: what the app printed, or what it did wrong. */
   void (*log)(void *ctx, const char *line, size_t len);
+  /* Optional. Events wait for the app. May be called inside a widget's callback, and may
+   * only call axp_process_input and axp_process_input_taken. */
+  void (*events_waiting)(void *ctx, axp_process *process);
 } axp_process_host_v1;
 
 axp_ui_result axp_process_create(const axp_process_host_v1 *host, axp_process **out);

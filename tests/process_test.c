@@ -88,7 +88,7 @@ static axp_process *make(void) {
   memset(wins, 0, sizeof wins);
   logs = refuse_open = 0;
   logged[0] = 0;
-  const axp_process_host_v1 host = {sizeof host, 0, NULL, h_open, h_opened, h_focus, h_close, h_log};
+  const axp_process_host_v1 host = {sizeof host, 0, NULL, h_open, h_opened, h_focus, h_close, h_log, NULL};
   axp_process *p;
   assert(axp_process_create(&host, &p) == AXP_UI_OK);
   return p;
@@ -496,6 +496,32 @@ static void test_random_lines(void) {
   axp_process_destroy(p);
 }
 
+/* A host that writes events out as soon as they exist. */
+static char written[1 << 16];
+static void write_now(void *c, axp_process *p) {
+  (void)c;
+  const char *bytes;
+  const size_t n = axp_process_input(p, &bytes), had = strlen(written);
+  assert(n > 0 && had + n < sizeof written);
+  memcpy(written + had, bytes, n);
+  written[had + n] = 0;
+  assert(axp_process_input_taken(p, n) == AXP_UI_OK);
+}
+static void test_writing_at_once(void) {
+  memset(wins, 0, sizeof wins);
+  const axp_process_host_v1 host = {sizeof host, 0, NULL, h_open, h_opened, h_focus, h_close, h_log, write_now};
+  axp_process *p;
+  assert(axp_process_create(&host, &p) == AXP_UI_OK);
+  assert(say(p, "axp1\topen\tlist\tTo-do") == AXP_UI_OK && list(p, 1, "") == AXP_UI_OK);
+  window *w = win("list");
+  assert(type(w, 3, "a") == AXP_UI_QUEUED && type(w, 3, "ab") == AXP_UI_QUEUED);
+  assert(list(p, 2, "a") == AXP_UI_OK && shows(w, 3, "ab"));
+  assert(axp_app_press(w->app, w->w[4].token) == AXP_UI_QUEUED && axp_process_close_screen(p, w) == AXP_UI_OK);
+  assert(!strcmp(written, "axp1\t1\tlist\topened\naxp1\t2\tlist\ttyped\tdraft\t0\ta\naxp1\t3\tlist\ttyped\tdraft\t0\tab\n"
+                          "axp1\t4\tlist\tpressed\tadd\t0\naxp1\t5\tlist\tclosed\n"));
+  axp_process_destroy(p);
+}
+
 static void test_arguments(void) {
   axp_process *p = (axp_process *)1;
   assert(axp_process_create(NULL, &p) == AXP_UI_BAD_ARGUMENT && !p);
@@ -519,6 +545,7 @@ int main(void) {
   test_limits();
   test_random_typing();
   test_random_lines();
+  test_writing_at_once();
   test_arguments();
   puts("app process tests: PASS");
   return 0;

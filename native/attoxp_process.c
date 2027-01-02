@@ -142,8 +142,12 @@ static axp_ui_result send(axp_process *p, const screen *s, const char *what, con
   return AXP_UI_QUEUED;
 }
 
-static axp_ui_result on_event(void *ctx, const axp_screen_event *event) {
-  screen *s = (screen *)ctx;
+/* After the event is complete in every way, because the host may write it out at once. */
+static void announce(axp_process *p) {
+  if (p->host.events_waiting && !p->ended && waiting(p)) p->host.events_waiting(p->host.ctx, p);
+}
+
+static axp_ui_result queue_event(screen *s, const axp_screen_event *event) {
   axp_process *p = s->process;
   const control *c = NULL;
   for (uint32_t i = 0; i < s->now.count && !c; ++i)
@@ -173,6 +177,13 @@ static axp_ui_result on_event(void *ctx, const axp_screen_event *event) {
     if (s->typed[i].action == c->action) slot = i;
   s->typed[slot].action = c->action;
   s->typed[slot].number = p->number;
+  return sent;
+}
+
+static axp_ui_result on_event(void *ctx, const axp_screen_event *event) {
+  screen *s = (screen *)ctx;
+  const axp_ui_result sent = queue_event(s, event);
+  if (sent == AXP_UI_QUEUED) announce(s->process);
   return sent;
 }
 
@@ -582,6 +593,7 @@ axp_ui_result axp_process_output(axp_process *p, const char *bytes, size_t len) 
     }
   }
   p->busy = 0;
+  announce(p);
   return p->ended ? AXP_UI_QUOTA : AXP_UI_OK;
 }
 
@@ -614,6 +626,7 @@ axp_ui_result axp_process_close_screen(axp_process *p, void *host_screen) {
     p->busy = 1;
     close_at(p, i);
     p->busy = 0;
+    announce(p);
     return AXP_UI_OK;
   }
   return AXP_UI_STALE;
