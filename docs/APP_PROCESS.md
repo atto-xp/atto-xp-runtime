@@ -79,6 +79,15 @@ One case isn't solved: if the user goes on typing after pressing a button that c
 field, and the app hasn't answered yet, the old text stays in front of the new letters.
 Nothing that was typed is lost. An app normally answers in about a millisecond.
 
+## Data and ending
+
+The host gives the app one folder for its data, such as `Application Support` on macOS. The
+app reads and writes files there with `std.fs`, and can reach nothing else. Save after each
+change: a phone may end an app at any time without telling it.
+
+When the user quits, the app first gets the events that wait and then the end of its input.
+It has 2.5 seconds to save and return from `main`. After that it is stopped.
+
 ## Mistakes in the app
 
 A wrong view stops its screen with an error, and the log says what was wrong and at which

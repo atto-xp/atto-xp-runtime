@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* One call handles this much of the app's output, so that an app that never stops printing
@@ -83,6 +84,33 @@ axp_ui_result axp_atto_app_start(const axp_process_host_v1 *host, int argc, cons
   return AXP_UI_OK;
 }
 
+/* Makes the folder and those above it, for this user only. */
+static int make_folder(const char *path) {
+  char part[1024];
+  const size_t size = strlen(path);
+  if (path[0] != '/' || size >= sizeof part) return 0;
+  for (size_t i = 1; i <= size; ++i) {
+    if (path[i] != '/' && path[i] != '\0') continue;
+    memcpy(part, path, i);
+    part[i] = '\0';
+    if (mkdir(part, 0700) != 0 && errno != EEXIST && errno != EISDIR) {
+      struct stat there; /* a folder above may be one that nobody may write, and exist */
+      if (stat(part, &there) != 0) return 0;
+    }
+  }
+  struct stat made;
+  return stat(path, &made) == 0 && S_ISDIR(made.st_mode);
+}
+
+axp_ui_result axp_atto_app_start_with_data(const axp_process_host_v1 *host, const char *folder,
+                                           axp_atto_app **out) {
+  if (!out) return AXP_UI_BAD_ARGUMENT;
+  *out = NULL;
+  if (!folder || !make_folder(folder)) return AXP_UI_BAD_ARGUMENT;
+  const char *const options[] = {"--folder", folder, "--allow-read=.", "--allow-write=.", "--"};
+  return axp_atto_app_start(host, 5, options, out);
+}
+
 int axp_atto_app_output(const axp_atto_app *a) { return atto_app_output_v1(a->atto); }
 int axp_atto_app_errors(const axp_atto_app *a) { return atto_app_errors_v1(a->atto); }
 int axp_atto_app_blocked_input(const axp_atto_app *a) {
@@ -142,9 +170,23 @@ int axp_atto_app_run(axp_atto_app *a) {
 int axp_atto_app_stop(axp_atto_app *a, int wait_ms) {
   int32_t code = -1;
   if (!a) return -1;
-  if (!atto_app_wait_v1(a->atto, 0, &code)) {
+  int ended = atto_app_wait_v1(a->atto, 0, &code);
+  if (!ended) {
+    /* Without more input an app ends by itself, after it has saved what it wants to keep. What
+     * it prints is taken meanwhile, or it could wait for that. */
+    int finished = 0;
+    for (int left = wait_ms / 2; left > 0 && !ended; left -= 10) {
+      (void)axp_atto_app_run(a);
+      if (!finished && !axp_process_input(a->process, NULL)) {
+        (void)atto_app_finish_input_v1(a->atto);
+        finished = 1;
+      }
+      ended = atto_app_wait_v1(a->atto, 10, &code);
+    }
+  }
+  if (!ended) {
     atto_app_stop_v1(a->atto);
-    if (!atto_app_wait_v1(a->atto, wait_ms, &code)) return -1;
+    if (!atto_app_wait_v1(a->atto, wait_ms - wait_ms / 2, &code)) return -1;
   }
   (void)axp_atto_app_run(a); /* its last words */
   axp_process_destroy(a->process);
