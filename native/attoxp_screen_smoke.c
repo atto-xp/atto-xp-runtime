@@ -31,20 +31,25 @@ axp_smoke_status axp_screen_smoke_tick(axp_screen_smoke *s, const axp_screen_dri
       done = on && d->widgets.read_text(screen, step->node, text, sizeof text) && strcmp(text, step->text) == 0;
       break;
     case AXP_SCREEN_EXPECT_NOT: done = on && !d->widgets.read_text(screen, step->node, text, sizeof text); break;
+    /* A screen that is still sliding into place gets these once it is there. */
     case AXP_SCREEN_PRESS:
+      if (screen && !on) break;
       if (!on || !d->widgets.press(screen, step->node)) return fail(s, "cannot press", "");
       done = 1;
       break;
     case AXP_SCREEN_PICK:
+      if (screen && !on) break;
       if (!on || !d->widgets.pick || !d->widgets.pick(screen, step->node, strtoll(step->text, NULL, 10)))
         return fail(s, "cannot pick", "");
       done = 1;
       break;
     case AXP_SCREEN_TYPE:
+      if (screen && !on) break;
       if (!on || !d->widgets.type || !d->widgets.type(screen, step->node, step->text)) return fail(s, "cannot type", "");
       done = 1;
       break;
     case AXP_SCREEN_CLOSE:
+      if (screen && !on) break;
       if (!on) return fail(s, "cannot close", "");
       d->close(d->ctx, screen);
       done = 1;
