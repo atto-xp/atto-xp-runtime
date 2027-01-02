@@ -371,7 +371,7 @@ static void huge_label(void) {
   window *w = opened_list(p);
   const size_t size = 700000;
   char *line = malloc(size + 64);
-  const int n = sprintf(line, "axp1\tshow\tlist\t1\tfield\tf\t0\t");
+  const int n = snprintf(line, size + 64, "axp1\tshow\tlist\t1\tfield\tf\t0\t");
   memset(line + n, 'x', size);
   strcpy(line + n + size, "\ttext");
   assert(say(p, line) == AXP_UI_OK && w->quarantined == AXP_UI_QUOTA);
