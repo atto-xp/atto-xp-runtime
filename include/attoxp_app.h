@@ -146,6 +146,57 @@ axp_ui_result axp_app_close(axp_app *app);
  * Do NOT use app after this call, even if outstanding tickets remain. */
 void axp_app_destroy(axp_app *app);
 
+/* ---- screens of an app process ----
+ *
+ * An app can also be a whole Atto process that shows one or more screens. Such an axp_app
+ * has no guest. It is one screen: axp_app_show gives it the next view, and what the user
+ * does goes to `event`. Everything here runs on the UI thread, an event is passed on
+ * inside the native callback, and nothing waits for the process, so axp_app_drain and
+ * post_drain are not used. attoxp_process.h builds on this. */
+typedef struct axp_screen_node {
+  uint32_t kind;   /* axp_node_kind */
+  uint32_t parent; /* 0 for the first node, else the place of an earlier node from 1 */
+  /* Names an interactive node, 0 for the others. The same number means the same control
+   * in the next view. Fields and sliders follow the rules of the guest ABI for blocks. */
+  int64_t action;
+  const uint8_t *text; /* as in the guest ABI; borrowed for the call */
+  uint32_t text_len;
+} axp_screen_node;
+
+typedef enum axp_screen_event_kind {
+  AXP_SCREEN_PRESSED = 1, /* a button, a switch, or Enter in a field */
+  AXP_SCREEN_PICKED = 2,  /* a slider; `value` is what the user picked */
+  AXP_SCREEN_TYPED = 3    /* a field; `text` is all of its text */
+} axp_screen_event_kind;
+
+typedef struct axp_screen_event {
+  axp_screen_event_kind kind;
+  int64_t action;
+  int64_t value;
+  const uint8_t *text; /* borrowed, not NUL-terminated */
+  size_t text_len;
+} axp_screen_event;
+
+typedef struct axp_screen_v1 {
+  uint32_t struct_size;
+  uint32_t reserved_zero;
+  void *ctx;
+  /* Return AXP_UI_QUEUED if the event is on its way, or AXP_UI_QUOTA to have the field
+   * keep its text and report it again after the next commit. Must not call the app. */
+  axp_ui_result (*event)(void *ctx, const axp_screen_event *event);
+} axp_screen_v1;
+
+axp_ui_result axp_app_create_screen(const axp_screen_v1 *screen, const axp_adapter_v1 *adapter,
+                                    axp_app **out);
+/* Changes only what differs from the view on screen. A bad view stops this screen. */
+axp_ui_result axp_app_show(axp_app *app, const axp_screen_node *nodes, uint32_t count);
+/* Stops a screen whose app did something wrong; the adapter shows an error. */
+axp_ui_result axp_app_stop(axp_app *app, axp_ui_result why);
+/* What the user sees in a field of the last view: 1 and the text, or 0 if there is no such
+ * field. The text is borrowed until the next call on the app. */
+int axp_app_field_text(const axp_app *app, int64_t field, int64_t *revision,
+                       const uint8_t **text, size_t *len);
+
 /* Read-only accessors, UI thread. */
 uint64_t axp_app_revision(const axp_app *app);
 int64_t axp_app_state(const axp_app *app);

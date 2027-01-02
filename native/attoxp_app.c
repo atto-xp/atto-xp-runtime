@@ -42,6 +42,7 @@ typedef struct retained_node {
   uint32_t text_len;
   uint8_t text[MAX_TEXT_BYTES];
   int64_t field_action; /* 0 unless the node is a field */
+  int64_t action; /* the one the node was created with */
 } retained_node;
 
 /* What the user sees in a field. Kept until the app closes, also while the field
@@ -71,6 +72,7 @@ struct axp_dispatch_ticket { axp_app *app; uint64_t sequence; };
 
 struct axp_app {
   axp_guest_v1 guest;
+  axp_screen_v1 screen; /* `event` is NULL for an app with a guest */
   axp_adapter_v1 adapter;
   void (*post_drain_ticket)(void *ctx, axp_dispatch_ticket *ticket);
   axp_ui_result (*post_drain_value)(void *ctx, axp_dispatch_value_v3 token);
@@ -327,6 +329,7 @@ static axp_ui_result apply_op(axp_app *a, const axp_wire_op *op) {
   switch (op->code) {
     case AXP_WIRE_CREATE: {
       memset(r, 0, sizeof *r);
+      r->action = op->action;
       if (op->kind == AXP_NODE_FIELD) r->field_action = op->action;
       adapter_text(a, op, r->field_action, text);
       memcpy(r->text, op->text, op->text_len);
@@ -420,6 +423,7 @@ static axp_ui_result app_submit(axp_app *a, const axp_ui_batch_v1 *b) {
 
 axp_ui_result axp_app_submit(axp_app *a, const axp_ui_batch_v1 *batch) {
   if (!a) return AXP_UI_BAD_ARGUMENT;
+  if (a->screen.event) return AXP_UI_UNSUPPORTED;
   /* The trusted native caller cannot re-enter while guest or adapter code
    * holds a provisional view; the internal render() uses app_submit(). */
   if (a->starting || a->draining || a->committing) return AXP_UI_REENTRANT;
@@ -519,8 +523,11 @@ static void diff_view(axp_app *a, uint32_t count, axp_wire_writer *w) {
   while (m < count) {
     const axp_wire_node *old = &a->tree.nodes[m + 1];
     if (!old->live || old->kind != a->view[m].kind || old->parent != a->view[m].parent) break;
-    /* Another action is another field. */
-    if (old->kind == AXP_NODE_FIELD && old->action != a->view[m].action) break;
+    /* Another action is another field. On a screen it is another control of any kind,
+     * and a new widget, so a click that is under way can't land on the wrong one. */
+    if ((old->kind == AXP_NODE_FIELD || (a->screen.event && interactive_kind(old->kind))) &&
+        old->action != a->view[m].action)
+      break;
     m++;
   }
   /* Leaves first. Ids above m never parent ids at or below m in a guest tree. */
@@ -555,6 +562,34 @@ static void diff_view(axp_app *a, uint32_t count, axp_wire_writer *w) {
   }
 }
 
+/* Takes a screen's nodes as the next view. A field that is no longer in it is forgotten:
+ * the app process has its text and sends it along if the field comes back. */
+static axp_ui_result take_view(axp_app *a, const axp_screen_node *nodes, uint32_t count) {
+  if (count < 1 || count > AXP_UI_MAX_NODES) return AXP_UI_QUOTA;
+  for (uint32_t i = 0; i < count; ++i) {
+    staged_node *n = &a->view[i];
+    const axp_screen_node *from = &nodes[i];
+    if (from->kind < AXP_NODE_COLUMN || from->kind > AXP_NODE_FIELD) return AXP_UI_BAD_ARGUMENT;
+    if (i == 0 ? from->parent != 0 : (from->parent < 1 || from->parent > i)) return AXP_UI_BAD_ARGUMENT;
+    if (from->text_len > MAX_TEXT_BYTES) return AXP_UI_QUOTA;
+    n->kind = (uint8_t)from->kind;
+    n->parent = from->parent;
+    n->action = from->action;
+    n->insert_count = 0;
+    n->text_len = from->text_len;
+    if (from->text_len) memcpy(n->text, from->text, from->text_len);
+  }
+  for (uint32_t f = 0; f < AXP_UI_MAX_FIELDS; ++f) {
+    int shown = 0;
+    for (uint32_t i = 0; i < count && !shown; ++i)
+      shown = a->view[i].kind == AXP_NODE_FIELD && a->view[i].action == a->fields[f].action;
+    if (!shown) memset(&a->fields[f], 0, sizeof a->fields[f]);
+  }
+  return AXP_UI_OK;
+}
+
+static axp_ui_result commit_view(axp_app *a, uint32_t count);
+
 /* A bad view is a guest bug, so it kills the app rather than half-rendering. */
 static axp_ui_result render(axp_app *a) {
   uint32_t count = 0;
@@ -563,6 +598,10 @@ static axp_ui_result render(axp_app *a) {
     quarantine(a, pulled);
     return AXP_UI_QUARANTINED;
   }
+  return commit_view(a, count);
+}
+
+static axp_ui_result commit_view(axp_app *a, uint32_t count) {
   axp_wire_writer w;
   axp_wire_writer_init(&w, a->encoded, sizeof a->encoded);
   diff_view(a, count, &w);
@@ -585,13 +624,14 @@ static axp_ui_result render(axp_app *a) {
   return submitted;
 }
 
-axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
-                             axp_app **out) {
+/* Exactly one of `guest` and `screen` is given. */
+static axp_ui_result create_app(const axp_guest_v1 *guest, const axp_screen_v1 *screen,
+                                const axp_adapter_v1 *adapter, axp_app **out) {
   if (!out) return AXP_UI_BAD_ARGUMENT;
   /* On every failure, the caller must never retain a stale app pointer.
    * Do this before guest/adapter validation and before allocating resources. */
   *out = NULL;
-  if (!guest || !adapter ||
+  if ((!guest && !screen) || !adapter ||
       (adapter->struct_size != sizeof *adapter &&
        adapter->struct_size != sizeof(axp_adapter_v2) &&
        adapter->struct_size != sizeof(axp_adapter_v3)) ||
@@ -604,19 +644,22 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
   const axp_adapter_v3 *v3 = is_v3 ? (const axp_adapter_v3 *)adapter : NULL;
   if ((is_v2 && !v2->post_drain_ticket) ||
       (is_v3 && !v3->post_drain_value) ||
-      (!is_v2 && !is_v3 && !adapter->post_drain) ||
+      (!is_v2 && !is_v3 && !screen && !adapter->post_drain) ||
       !adapter->is_ui_thread || !adapter->create_node ||
       !adapter->set_text || !adapter->remove_node)
     return AXP_UI_BAD_ARGUMENT;
-  if (!guest->abi_major || !guest->abi_minor || !guest->init || !guest->update ||
-      !guest->node_count || !guest->node_kind || !guest->node_parent ||
-      !guest->node_action || !guest->node_text_len || !guest->node_text_byte)
+  if (screen && (screen->struct_size != sizeof *screen || screen->reserved_zero != 0 || !screen->event))
     return AXP_UI_BAD_ARGUMENT;
-  if (guest->abi_major() != AXP_GUEST_ABI_MAJOR || guest->abi_minor() != AXP_GUEST_ABI_MINOR)
+  if (guest && (!guest->abi_major || !guest->abi_minor || !guest->init || !guest->update ||
+      !guest->node_count || !guest->node_kind || !guest->node_parent ||
+      !guest->node_action || !guest->node_text_len || !guest->node_text_byte))
+    return AXP_UI_BAD_ARGUMENT;
+  if (guest && (guest->abi_major() != AXP_GUEST_ABI_MAJOR || guest->abi_minor() != AXP_GUEST_ABI_MINOR))
     return AXP_UI_BAD_ABI;
   axp_app *a = (axp_app *)calloc(1, sizeof *a);
   if (!a) return AXP_UI_QUOTA;
-  a->guest = *guest;
+  if (guest) a->guest = *guest;
+  else a->screen = *screen;
   a->adapter = *adapter;
   a->post_drain_ticket = is_v2 ? v2->post_drain_ticket : NULL;
   a->post_drain_value = is_v3 ? v3->post_drain_value : NULL;
@@ -653,8 +696,43 @@ axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *ad
   return AXP_UI_OK;
 }
 
+axp_ui_result axp_app_create(const axp_guest_v1 *guest, const axp_adapter_v1 *adapter,
+                             axp_app **out) {
+  return create_app(guest, NULL, adapter, out);
+}
+axp_ui_result axp_app_create_screen(const axp_screen_v1 *screen, const axp_adapter_v1 *adapter,
+                                    axp_app **out) {
+  return create_app(NULL, screen, adapter, out);
+}
+
+/* The checks that axp_app_show and axp_app_stop share. */
+static axp_ui_result screen_ready(const axp_app *a) {
+  if (!a || !a->screen.event) return AXP_UI_BAD_ARGUMENT;
+  if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
+  if (a->closed) return AXP_UI_CLOSED_SCENE;
+  if (a->quarantined) return AXP_UI_QUARANTINED;
+  return a->committing ? AXP_UI_REENTRANT : AXP_UI_OK;
+}
+axp_ui_result axp_app_show(axp_app *a, const axp_screen_node *nodes, uint32_t count) {
+  const axp_ui_result ready = screen_ready(a);
+  if (ready != AXP_UI_OK) return ready;
+  if (!nodes) return AXP_UI_BAD_ARGUMENT;
+  a->started = 1;
+  const axp_ui_result taken = take_view(a, nodes, count);
+  if (taken != AXP_UI_OK) {
+    quarantine(a, taken);
+    return AXP_UI_QUARANTINED;
+  }
+  return commit_view(a, count);
+}
+axp_ui_result axp_app_stop(axp_app *a, axp_ui_result why) {
+  const axp_ui_result ready = screen_ready(a);
+  if (ready == AXP_UI_OK) quarantine(a, why);
+  return ready;
+}
+
 axp_ui_result axp_app_start(axp_app *a) {
-  if (!a) return AXP_UI_BAD_ARGUMENT;
+  if (!a || a->screen.event) return AXP_UI_BAD_ARGUMENT;
   if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
   if (a->closed) return AXP_UI_CLOSED_SCENE;
   if (a->started) return AXP_UI_BAD_ARGUMENT;
@@ -818,7 +896,37 @@ axp_ui_result axp_app_edit(axp_app *a, axp_ui_handle_v1 token, int64_t revision,
   return app_press(a, token, &in);
 }
 
+/* Tells the owner of a screen at once. That only sends a message to another process, so
+ * unlike a guest's update it can't change a widget that is still handling the event, and
+ * no later view can change what the user pressed. */
+static axp_ui_result send_screen_event(axp_app *a, axp_ui_handle_v1 token, const event_input *in) {
+  if (!a->adapter.is_ui_thread(a->adapter.ctx)) return AXP_UI_WRONG_THREAD;
+  if (a->closed) return AXP_UI_CLOSED_SCENE;
+  if (a->quarantined) return AXP_UI_QUARANTINED;
+  axp_mutex_lock(&a->queue_mu);
+  const axp_ui_result admitted = admit_press(a, from_ui(token), in);
+  const uint32_t id = find_press_token(a, from_ui(token));
+  axp_mutex_unlock(&a->queue_mu);
+  if (admitted != AXP_UI_QUEUED) return admitted;
+  const axp_screen_event event = {
+      .kind = in->kind == EVENT_EDIT ? AXP_SCREEN_TYPED
+              : in->kind == EVENT_PICK ? AXP_SCREEN_PICKED : AXP_SCREEN_PRESSED,
+      .action = a->retained[id].action,
+      .value = in->value,
+      .text = in->text,
+      .text_len = in->len,
+  };
+  const axp_ui_result sent = a->screen.event(a->screen.ctx, &event);
+  field_text *f = in->kind == EVENT_EDIT ? find_field(a->fields, event.action) : NULL;
+  if (sent == AXP_UI_QUEUED && f) {
+    f->len = in->len;
+    memcpy(f->text, in->text, in->len);
+  }
+  return sent;
+}
+
 static axp_ui_result app_press(axp_app *a, axp_ui_handle_v1 token, const event_input *in) {
+  if (a && a->screen.event) return send_screen_event(a, token, in);
   if (a && a->post_drain_value) return app_press_value(a, token, in);
   if (!a) return AXP_UI_BAD_ARGUMENT;
   /* v2 has one heap-owned claim per successful post. Allocate BEFORE
@@ -1206,6 +1314,20 @@ void axp_app_destroy(axp_app *a) {
   const int reclaim = a->dispatch_claims == 0;
   axp_mutex_unlock(&a->queue_mu);
   if (reclaim) app_reclaim(a);
+}
+
+int axp_app_field_text(const axp_app *a, int64_t field, int64_t *revision, const uint8_t **text,
+                       size_t *len) {
+  if (!a || field < 1) return 0;
+  for (uint32_t i = 0; i < AXP_UI_MAX_FIELDS; ++i) {
+    const field_text *f = &a->fields[i];
+    if (f->action != field) continue;
+    *revision = f->revision;
+    *text = f->text;
+    *len = f->len;
+    return 1;
+  }
+  return 0;
 }
 
 uint64_t axp_app_revision(const axp_app *a) { return a->revision; }

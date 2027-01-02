@@ -24,6 +24,8 @@ test:
 	.build/app_test
 	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) tests/app_cross_scene_wave55_20261105.c -o .build/app_cross_scene_wave55
 	.build/app_cross_scene_wave55
+	$(CC) $(CFLAGS) -UNDEBUG $(INC) -pthread $(APP_SRC) native/attoxp_process.c tests/process_test.c -o .build/process_test
+	.build/process_test
 asan:
 	$(MAKE) test CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer"
 tsan:
